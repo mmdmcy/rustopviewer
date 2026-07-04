@@ -338,7 +338,7 @@ mod tests {
                     ]
                 },
                 "CurrentTailnet": {
-                    "Name": "user@example.com",
+                    "Name": "example-tailnet",
                     "MagicDNSEnabled": true
                 }
             }"#,
@@ -351,8 +351,11 @@ mod tests {
         assert!(status.magic_dns_enabled);
         assert!(status.https_certificates_available);
         assert_eq!(status.host_name.as_deref(), Some("Workstation"));
-        assert_eq!(status.dns_name.as_deref(), Some("workstation.example.ts.net"));
-        assert_eq!(status.tailnet_name.as_deref(), Some("user@example.com"));
+        assert_eq!(
+            status.dns_name.as_deref(),
+            Some("workstation.example.ts.net")
+        );
+        assert_eq!(status.tailnet_name.as_deref(), Some("example-tailnet"));
         assert_eq!(status.tailscale_ips, vec![Ipv4Addr::new(100, 124, 204, 65)]);
     }
 
@@ -372,7 +375,7 @@ mod tests {
                     ]
                 },
                 "CurrentTailnet": {
-                    "Name": "user@example.com",
+                    "Name": "example-tailnet",
                     "MagicDNSEnabled": true
                 }
             }"#,
