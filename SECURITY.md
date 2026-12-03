@@ -7,6 +7,10 @@ you:
   socket 0600) or a loopback address; any other address is refused.
 - Access goes through SSH, so SSH's keys and host keys are the
   authentication; the viewer adds a random 256-bit key per session.
+- RustOp Viewer adds no encryption of its own: the tunnel's key exchange
+  is SSH's. Use OpenSSH 9.0 or newer on the computer you connect from
+  (sntrup761x25519-sha512, post-quantum by default), or 10.0 or newer
+  (mlkem768x25519-sha256 by default), with a server that offers the same.
 - The key becomes an HttpOnly, SameSite=Strict cookie. Requests must name a
   loopback host (no DNS rebinding); browsers' cross-site requests and
   foreign origins are refused; input must be JSON (no form posts); pages
@@ -19,9 +23,14 @@ you:
   under `%LOCALAPPDATA%\rustopviewer`, which only the user and the PC's
   administrators can open; Windows deletes it when `serve` exits, and the
   task's side stops within a second. The task's log never holds the key.
+- On Wayland it talks only to the compositor's socket in the user's own
+  runtime folder (`$XDG_RUNTIME_DIR`, which only that user can open), as
+  any program of that user can. Its virtual mouse and keyboard exist only
+  while `serve` runs. On Hyprland with permissions enforced, screen
+  capture needs a rule or an answer on the screen; see the README.
 - Clipboard text travels only in same-origin JSON POSTs, never in a URL;
-  it is text only, at most 1 MB, and never logged. An X11 host keeps the
-  viewer's text only while it owns the clipboard; Windows and macOS keep
+  it is text only, at most 1 MB, and never logged. An X11 or Wayland host keeps
+  the viewer's text only while it owns the clipboard; Windows and macOS keep
   it on their clipboard like anything copied there.
 
 On a Mac, RustOp Viewer reaches the screen through macOS's own Screen

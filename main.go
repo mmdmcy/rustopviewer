@@ -27,7 +27,8 @@ var version = "0.4.0"
 const usage = `RustOp Viewer: your own devices' desktops in a browser, over SSH.
 
 Usage:
-  rustopviewer serve [--socket PATH | --listen 127.0.0.1:PORT] [--display :0] [--until-stdin-closes] [--open]
+  rustopviewer serve [--socket PATH | --listen 127.0.0.1:PORT] [--until-stdin-closes] [--open]
+                     [--backend auto|wayland|x11] [--wayland-display NAME] [--output NAME] [--display :0]
   rustopviewer install | uninstall      (Windows: the task that shows the desktop to SSH sessions;
                                         macOS: let Screen Sharing show this Mac to serve)
   rustopviewer version
@@ -36,7 +37,11 @@ serve prints "ready key=KEY" when it listens. Open http://127.0.0.1:PORT/?k=KEY
 through an SSH tunnel to the socket (a fleet tool can do all of this for you).
 --open opens this computer's browser on it instead, to try it on the machine itself.
 Nothing listens on the network: a socket (default ~/.local/state/rustopviewer/rov.sock,
-only for this user) or a loopback address (on Windows always, default 127.0.0.1:47800).`
+only for this user) or a loopback address (on Windows always, default 127.0.0.1:47800).
+On Linux it shows a Wayland compositor (Hyprland, sway and other wlroots ones) when
+$WAYLAND_DISPLAY or --wayland-display names one, an X display when $DISPLAY or --display
+does, and otherwise the compositor whose wayland-* socket answers in $XDG_RUNTIME_DIR
+(as over SSH), else X display :0. --output picks a Wayland monitor by name.`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -127,6 +132,9 @@ func newKey() (string, error) {
 // serveOptions are serve's flags.
 type serveOptions struct {
 	socket, address, display string
+	backend, waylandDisplay  string // Linux: which desktop to show
+	output                   string // Wayland: which monitor
+	displaySet               bool   // --display given or $DISPLAY set
 	untilStdin, open         bool
 }
 
@@ -136,11 +144,20 @@ func serve(args []string) error {
 	flags.StringVar(&o.socket, "socket", defaultSocket(), "Unix socket to listen on")
 	flags.StringVar(&o.address, "listen", defaultListen, "loopback address instead of a socket")
 	flags.StringVar(&o.display, "display", envOr("DISPLAY", ":0"), "X display (not on Windows or macOS)")
+	flags.StringVar(&o.backend, "backend", "auto", "Linux: auto, wayland or x11")
+	flags.StringVar(&o.waylandDisplay, "wayland-display", os.Getenv("WAYLAND_DISPLAY"), "Linux: the Wayland compositor's socket, a name in $XDG_RUNTIME_DIR or a path")
+	flags.StringVar(&o.output, "output", "", "Wayland: the output (monitor) to show, by name")
 	flags.BoolVar(&o.untilStdin, "until-stdin-closes", false, "stop when standard input closes (an SSH session ending)")
 	flags.BoolVar(&o.open, "open", false, "open this computer's browser on the viewer")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
+	o.displaySet = os.Getenv("DISPLAY") != ""
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "display" {
+			o.displaySet = true
+		}
+	})
 	if o.address == "" && !socketsWork {
 		return errors.New("--listen must be a loopback address like 127.0.0.1:47800 here")
 	}
@@ -149,7 +166,7 @@ func serve(args []string) error {
 	if handled, err := serveElsewhere(o); handled {
 		return err
 	}
-	screen, clip, closeHost, err := openHost(o.display)
+	screen, clip, closeHost, name, err := openHostFor(o)
 	if err != nil {
 		return err
 	}
@@ -168,7 +185,7 @@ func serve(args []string) error {
 	}
 	fmt.Printf("ready key=%s\n", key)
 	width, height := screen.Size()
-	fmt.Fprintf(os.Stderr, "rustopviewer %s: %dx%d %s on %s\n", version, width, height, hostName(o.display), where)
+	fmt.Fprintf(os.Stderr, "rustopviewer %s: %dx%d %s on %s\n", version, width, height, name, where)
 	if o.untilStdin {
 		go func() {
 			io.Copy(io.Discard, os.Stdin)
