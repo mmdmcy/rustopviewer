@@ -24,7 +24,8 @@ small and hard to misuse:
 - **Standard library only.** Go, no third-party modules: on Linux it
   speaks the X11 protocol itself (screen through GetImage, mouse and
   keyboard through the X server's XTEST extension, the clipboard through X
-  selections), on Windows it calls Windows' own DLLs (GDI, SendInput, the
+  selections) or the Wayland protocol itself (screen capture, a virtual
+  mouse and keyboard, and data control for the clipboard), on Windows it calls Windows' own DLLs (GDI, SendInput, the
   clipboard), on a Mac it speaks VNC to macOS's own Screen Sharing, and it
   streams JPEG to an `<img>`.
 
@@ -42,6 +43,47 @@ ssh -L 127.0.0.1:47800:/home/me/.local/state/rustopviewer/rov.sock server \
 A fleet tool can do the same in one step:
 [driven by another tool](docs/architecture.md#driven-by-another-tool) says
 what it runs.
+
+## Linux: X11 and Wayland
+
+`serve` shows an X11 desktop or a Wayland compositor's, whichever runs:
+
+- `$WAYLAND_DISPLAY` or `--wayland-display NAME` names a compositor:
+  Wayland.
+- `$DISPLAY` or `--display :N` names an X display: X11.
+- Neither, as in an SSH session: the compositor whose `wayland-*` socket
+  in `$XDG_RUNTIME_DIR` answers (the newest, when several do), else X
+  display `:0`. When neither is there, `serve` says so and names the
+  folder it searched.
+
+`--backend wayland` or `--backend x11` decides instead. The start line
+names what `serve` opened: the socket, the output and the capture
+protocol.
+
+On Wayland, RustOp Viewer speaks the compositor's own protocols, so it
+works with compositors that offer them, such as Hyprland and sway
+(tested with Hyprland 0.57 and sway 1.12).
+
+| What | Protocol |
+| --- | --- |
+| Screen | ext-image-copy-capture-v1, else wlr-screencopy-unstable-v1 |
+| Mouse | wlr-virtual-pointer-unstable-v1 |
+| Keyboard | virtual-keyboard-unstable-v1, with a keymap of RustOp Viewer's own |
+| Clipboard | ext-data-control-v1, else wlr-data-control-unstable-v1 |
+
+GNOME and KDE Plasma offer screen capture and input to other programs
+only through the desktop portal, which asks the person at the screen;
+RustOp Viewer does not use it yet (see [ROADMAP](ROADMAP.md)).
+
+With several monitors, Wayland shows one output: the one at the top-left
+corner of the layout (position 0,0), or the one `--output NAME` names.
+The start line lists the outputs by name when there are several. On X11
+the viewer shows the whole X screen, all monitors together.
+
+On Hyprland with `ecosystem:enforce_permissions` on, Hyprland asks before
+a program reads the screen; allow RustOp Viewer's path for `screencopy`
+in its permission rules, or answer the prompt on the screen. With the
+setting off (Hyprland's default), nothing asks.
 
 ## Windows
 
@@ -149,17 +191,19 @@ it, already selected.
 The text travels only inside same-origin JSON requests, like mouse and
 keyboard input: never in a URL, and never logged. On an X11 host RustOp
 Viewer owns the X11 CLIPBOARD selection while it holds your text, so it
-stays pasteable until another program copies or the session ends; on a
-Windows host the text goes on Windows' clipboard (CF_UNICODETEXT, lines
+stays pasteable until another program copies or the session ends; a
+Wayland host does the same with the seat's selection; on a Windows host the text goes on Windows' clipboard (CF_UNICODETEXT, lines
 ending in CRLF there and LF here) and stays there after the session; on a
 Mac it is on the pasteboard like anything copied there. Images and files
 do not travel yet.
 
 ## Supported
 
-- Hosts: Linux with an X11 desktop (Cinnamon, MATE, Xfce, KDE on X11, …),
-  Windows 10 and 11 (its primary monitor), and macOS 12 or newer through
-  Screen Sharing. Wayland is planned (see [ROADMAP](ROADMAP.md)).
+- Hosts: Linux with an X11 desktop (Cinnamon, MATE, Xfce, KDE on X11, …)
+  or a wlroots-style Wayland compositor (Hyprland, sway, …), Windows 10
+  and 11 (its primary monitor), and macOS 12 or newer through Screen
+  Sharing. GNOME and KDE on Wayland are not supported yet (see
+  [ROADMAP](ROADMAP.md)).
 - Viewers: any current browser.
 
 ## Build

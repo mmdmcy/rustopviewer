@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Wayland hosts: Hyprland, sway and other compositors that offer the
+  wlroots-style protocols. RustOp Viewer speaks the Wayland protocol over
+  the compositor's socket itself: the screen through
+  ext-image-copy-capture-v1 (else wlr-screencopy-unstable-v1) into shared
+  memory, the mouse through wlr-virtual-pointer, the keyboard through
+  virtual-keyboard-unstable-v1 with a US keymap of its own (any other
+  character on a spare key), and clipboard text both ways through
+  ext-data-control-v1 (else wlr-data-control). A still screen costs
+  nothing: the compositor holds a capture until the picture changes.
+- `serve` finds the desktop itself: Wayland when `$WAYLAND_DISPLAY` names
+  a compositor, X11 when `$DISPLAY` names a display, and over SSH, with
+  neither set, the compositor whose `wayland-*` socket answers in
+  `$XDG_RUNTIME_DIR`, else X display `:0`. `--backend`,
+  `--wayland-display` and `--output` (a monitor by name) decide instead.
+
 ## 0.4.0
 
 ### Added
