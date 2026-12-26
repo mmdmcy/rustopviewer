@@ -5,7 +5,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"image/color"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,5 +58,89 @@ func TestPasteboardRefuses(t *testing.T) {
 	broken := Pasteboard{Paste: []string{"/bin/sh", "-c", "echo 'no pasteboard here' >&2; exit 1"}}
 	if _, err := broken.Text(); err == nil || !strings.Contains(err.Error(), "no pasteboard here") {
 		t.Errorf("a failing command's own words are lost: %v", err)
+	}
+}
+
+func TestPasteboardImagesAndFilesWithFakeScript(t *testing.T) {
+	dir := t.TempDir()
+	imgStore := filepath.Join(dir, "clip.png")
+	filesStore := filepath.Join(dir, "clip.files")
+	fakeScript := filepath.Join(dir, "fake-osascript.sh")
+	scriptBody := `#!/bin/sh
+set -eu
+mode=""
+for arg in "$@"; do
+  case "$arg" in
+    *"set the clipboard to"*) mode="set-img" ;;
+    *"set imgData to"*) mode="get-img" ;;
+    *"writeObjects"*) mode="set-files" ;;
+    *"NSFilenamesPboardType"*) mode="get-files" ;;
+  esac
+done
+# Extract args after "--"
+after=0
+set_args=""
+case "$mode" in
+  set-img)
+    for arg in "$@"; do
+      if [ "$after" = 1 ]; then cp "$arg" "$IMG_STORE"; exit 0; fi
+      if [ "$arg" = "--" ]; then after=1; fi
+    done
+    exit 1
+    ;;
+  get-img)
+    if [ ! -s "$IMG_STORE" ]; then echo "none"; exit 0; fi
+    for arg in "$@"; do
+      if [ "$after" = 1 ]; then cp "$IMG_STORE" "$arg"; echo "ok"; exit 0; fi
+      if [ "$arg" = "--" ]; then after=1; fi
+    done
+    exit 1
+    ;;
+  set-files)
+    : > "$FILES_STORE"
+    for arg in "$@"; do
+      if [ "$after" = 1 ]; then printf '%s\n' "$arg" >> "$FILES_STORE"; fi
+      if [ "$arg" = "--" ]; then after=1; fi
+    done
+    ;;
+  get-files)
+    cat "$FILES_STORE" 2>/dev/null || true
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := Pasteboard{
+		Script: []string{fakeScript},
+		Env:    []string{"IMG_STORE=" + imgStore, "FILES_STORE=" + filesStore},
+	}
+
+	// Empty pasteboard returns nil image and nil files.
+	if img, err := p.Image(); err != nil || img != nil {
+		t.Fatalf("empty image: len=%d err=%v", len(img), err)
+	}
+	if files, err := p.Files(); err != nil || len(files) != 0 {
+		t.Fatalf("empty files: %v err=%v", files, err)
+	}
+
+	// PNG roundtrip.
+	pngBytes := makeTestPNG(t, 2, 2, color.NRGBA{R: 1, G: 2, B: 3, A: 255})
+	if err := p.SetImage(pngBytes); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.Image(); err != nil || !bytes.Equal(got, pngBytes) {
+		t.Fatalf("image roundtrip: len=%d err=%v", len(got), err)
+	}
+
+	// File list roundtrip (including spaces in filename).
+	sample := filepath.Join(dir, "my doc.pdf")
+	os.WriteFile(sample, []byte("pdf"), 0o600)
+	if err := p.SetFiles([]string{sample}); err != nil {
+		t.Fatal(err)
+	}
+	gotFiles, err := p.Files()
+	if err != nil || len(gotFiles) != 1 || gotFiles[0] != sample {
+		t.Fatalf("files roundtrip: %v err=%v", gotFiles, err)
 	}
 }

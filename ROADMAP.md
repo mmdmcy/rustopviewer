@@ -10,9 +10,10 @@
    the clipboard with pbcopy and pbpaste.
 4. **Choosing a monitor** on multi-monitor desktops, and lower bandwidth
    (sending only changed areas).
-5. **Clipboard** in both directions: text on Linux X11 and Wayland, Windows and macOS
-   hosts is done (0.4, up to 1 MB), and Control and ⌘ change places
-   between a Mac and a computer that is not one. Next: images and files.
+5. **Clipboard and files** in both directions: text (up to 1 MB), PNG images
+   (up to 16 MB) and files (drag-and-drop, paste, on-demand download up to
+   256 MB per file) across Linux X11/Wayland, Windows and macOS hosts, with
+   Control and ⌘ swapped between a Mac and a non-Mac.
 6. **Phones**: sign-in through an OpenID Connect provider for viewers that
    cannot open an SSH tunnel.
 7. **Wayland hosts** (done for wlroots-style compositors such as

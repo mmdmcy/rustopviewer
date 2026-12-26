@@ -1,12 +1,21 @@
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 [hidden] { display: none !important; }
 #screen { width: 100vw; height: 100vh; object-fit: contain; display: block; cursor: default; user-select: none; -webkit-user-drag: none; }
-#status { position: fixed; left: 8px; bottom: 6px; max-width: calc(100vw - 32px); font: 12px system-ui, sans-serif; color: #aaa; background: rgba(0,0,0,.55); padding: 2px 6px; border-radius: 4px; pointer-events: none; }
-#bar { position: fixed; top: 6px; right: 8px; display: flex; gap: 4px; opacity: .4; transition: opacity .15s; }
+#status { position: fixed; left: 8px; bottom: 6px; max-width: calc(100vw - 32px); font: 12px system-ui, sans-serif; color: #aaa; background: rgba(0,0,0,.65); padding: 3px 8px; border-radius: 4px; pointer-events: none; }
+#bar { position: fixed; top: 6px; right: 8px; display: flex; gap: 4px; opacity: .45; transition: opacity .15s; z-index: 10; }
 #bar:hover, #bar:focus-within { opacity: 1; }
-button { font: 12px system-ui, sans-serif; color: #ddd; background: rgba(32,32,32,.85); border: 1px solid #555; border-radius: 4px; padding: 3px 8px; cursor: pointer; }
-button:hover { background: rgba(70,70,70,.9); }
-#clip { position: fixed; top: 38px; right: 8px; width: min(420px, calc(100vw - 32px)); box-sizing: border-box; background: #1c1c1c; color: #ddd; border: 1px solid #555; border-radius: 6px; padding: 8px; font: 13px system-ui, sans-serif; }
+button, .btn { font: 12px system-ui, sans-serif; color: #ddd; background: rgba(32,32,32,.85); border: 1px solid #555; border-radius: 4px; padding: 3px 8px; cursor: pointer; text-decoration: none; display: inline-block; }
+button:hover, .btn:hover { background: rgba(70,70,70,.9); }
+#dropzone { position: fixed; inset: 0; z-index: 30; background: rgba(10, 14, 24, .72); display: flex; align-items: center; justify-content: center; pointer-events: none; }
+#dropzone div { font: 600 18px system-ui, sans-serif; color: #eef; border: 2px dashed #7aa2f7; border-radius: 10px; padding: 28px 40px; background: rgba(20, 26, 40, .85); }
+#downloads { position: fixed; top: 38px; right: 8px; z-index: 20; width: min(340px, calc(100vw - 32px)); background: #1c1c1c; color: #ddd; border: 1px solid #555; border-radius: 6px; padding: 8px; font: 12px system-ui, sans-serif; }
+.dlhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 600; }
+#dllist { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.dlrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #121212; border: 1px solid #333; border-radius: 4px; padding: 4px 6px; }
+.dlname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dlsize { color: #888; font-size: 11px; flex-shrink: 0; }
+#clip { position: fixed; top: 38px; right: 8px; z-index: 20; width: min(420px, calc(100vw - 32px)); box-sizing: border-box; background: #1c1c1c; color: #ddd; border: 1px solid #555; border-radius: 6px; padding: 8px; font: 13px system-ui, sans-serif; }
 #clip p { margin: 0 0 6px; }
 #cliptext { width: 100%; height: 140px; box-sizing: border-box; background: #111; color: #eee; border: 1px solid #444; font: 12px ui-monospace, monospace; }
-#clip div { margin-top: 6px; text-align: right; }
+#clipimg { max-width: 100%; max-height: 220px; display: block; margin: 6px auto; border: 1px solid #444; background: #111; }
+#clip div { margin-top: 6px; text-align: right; display: flex; justify-content: flex-end; gap: 6px; }

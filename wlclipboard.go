@@ -4,16 +4,15 @@ package main
 
 // The Wayland clipboard through a data-control protocol
 // (ext-data-control-v1, or zwlr_data_control_v1 where the compositor has
-// only that one): the two share their requests and events. To paste on
-// the remote, RustOp Viewer offers the viewer's text as the selection and
-// writes it to whichever program asks; to copy from it, it asks the
-// selection's owner for text through a pipe. Text only, at most
-// maxClipboard bytes either way, never logged.
+// only that one): the two share their requests and events. Carries text,
+// PNG images and local file lists in both directions; never logged.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +21,8 @@ import (
 
 // textTypes are the MIME types of text, the one asked for first first.
 var textTypes = []string{"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"}
+var fileTypes = []string{"text/uri-list", "x-special/gnome-copied-files"}
+var imageTypes = []string{"image/png"}
 
 // WlClipboard is the selection of a Wayland seat.
 type WlClipboard struct {
@@ -34,8 +35,10 @@ type WlClipboard struct {
 	offers  map[uint32][]string // offers announced, with their types
 	current uint32              // the selection's offer, 0 when empty
 	source  uint32              // our own source while it is the selection
-	text    string              // its text
-	gone    bool                // the device was taken away (finished)
+	kind    clipKind
+	data    []byte   // UTF-8 text, PNG bytes, or newline-joined file paths
+	files   []string // offered file paths when kind == clipFiles
+	gone    bool     // the device was taken away (finished)
 }
 
 // newWlClipboard sets up data control on the host's seat, or says why
@@ -114,12 +117,7 @@ func (cb *WlClipboard) dropOffer(id uint32) {
 	cb.c.send(id, 1, nil) // destroy
 }
 
-// SetText makes text the seat's selection, offered until another program
-// copies something or the session ends.
-func (cb *WlClipboard) SetText(text string) error {
-	if len(text) > maxClipboard {
-		return errClipboardTooBig
-	}
+func (cb *WlClipboard) offerSource(mimes []string, kind clipKind, data []byte, files []string) error {
 	cb.mu.Lock()
 	gone := cb.gone
 	cb.mu.Unlock()
@@ -130,22 +128,44 @@ func (cb *WlClipboard) SetText(text string) error {
 	source = cb.c.newID(func(op uint16, e *wlEvent) {
 		switch op {
 		case 0: // send: mime_type, fd
-			e.str()
+			mime := e.str()
 			fd := e.fd()
 			if fd < 0 {
 				return
 			}
 			cb.mu.Lock()
-			body := cb.text
-			if cb.source != source {
-				body = ""
+			var body []byte
+			if cb.source == source {
+				switch cb.kind {
+				case clipText:
+					if mime == "STRING" {
+						body = toLatin1(cb.data)
+					} else {
+						body = cb.data
+					}
+				case clipImage:
+					if mime == "image/png" {
+						body = cb.data
+					}
+				case clipFiles:
+					switch mime {
+					case "text/uri-list":
+						body = formatURIList(cb.files)
+					case "x-special/gnome-copied-files":
+						body = formatGnomeCopiedFiles(cb.files)
+					case "STRING":
+						body = toLatin1(cb.data)
+					default:
+						body = cb.data
+					}
+				}
 			}
 			cb.mu.Unlock()
-			go writeAndClose(fd, body)
+			go writeBytesAndClose(fd, body)
 		case 1: // cancelled: another selection took over
 			cb.mu.Lock()
 			if cb.source == source {
-				cb.source, cb.text = 0, ""
+				cb.source, cb.kind, cb.data, cb.files = 0, clipNone, nil, nil
 			}
 			cb.mu.Unlock()
 			cb.c.send(source, 1, nil) // destroy
@@ -154,14 +174,14 @@ func (cb *WlClipboard) SetText(text string) error {
 	if err := cb.c.send(cb.manager, 0, new(wlRequest).uint(source)); err != nil { // create_data_source
 		return err
 	}
-	for _, mime := range textTypes {
+	for _, mime := range mimes {
 		if err := cb.c.send(source, 0, new(wlRequest).str(mime)); err != nil {
 			return err
 		}
 	}
 	// The source we offered before gets cancelled, and goes then.
 	cb.mu.Lock()
-	cb.source, cb.text = source, text
+	cb.source, cb.kind, cb.data, cb.files = source, kind, data, files
 	cb.mu.Unlock()
 	if err := cb.c.send(cb.device, 0, new(wlRequest).uint(source)); err != nil { // set_selection
 		return err
@@ -170,64 +190,162 @@ func (cb *WlClipboard) SetText(text string) error {
 	return cb.c.roundTrip(cb.timeout)
 }
 
-func writeAndClose(fd int, body string) {
+func writeBytesAndClose(fd int, body []byte) {
 	f := os.NewFile(uintptr(fd), "clipboard")
 	defer f.Close()
-	io.WriteString(f, body)
+	if len(body) > 0 {
+		f.Write(body)
+	}
 }
 
-// Text returns the selection's text: our own while we hold it, else what
-// its owner writes into a pipe, "" when the selection is empty or not
-// text.
-func (cb *WlClipboard) Text() (string, error) {
-	cb.mu.Lock()
-	if cb.source != 0 {
-		text := cb.text
-		cb.mu.Unlock()
-		return text, nil
+// SetText makes text the seat's selection, offered until another program
+// copies something or the session ends.
+func (cb *WlClipboard) SetText(text string) error {
+	if len(text) > maxClipboard {
+		return errClipboardTooBig
 	}
+	data := []byte(strings.ReplaceAll(text, "\r\n", "\n"))
+	return cb.offerSource(textTypes, clipText, data, nil)
+}
+
+// SetImage makes a PNG image the seat's selection.
+func (cb *WlClipboard) SetImage(pngData []byte) error {
+	if err := validatePNG(pngData); err != nil {
+		return err
+	}
+	return cb.offerSource(imageTypes, clipImage, bytes.Clone(pngData), nil)
+}
+
+// SetFiles makes local file paths the seat's selection.
+func (cb *WlClipboard) SetFiles(paths []string) error {
+	var clean []string
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, p)
+		}
+	}
+	if len(clean) == 0 {
+		return errors.New("no files to place on the clipboard")
+	}
+	mimes := append(slices.Clone(fileTypes), textTypes...)
+	return cb.offerSource(mimes, clipFiles, []byte(strings.Join(clean, "\n")), slices.Clone(clean))
+}
+
+func (cb *WlClipboard) readOffer(wantMimes []string, limit int, tooBigErr error) (mime string, data []byte, err error) {
+	cb.mu.Lock()
 	offer, types, gone := cb.current, cb.offers[cb.current], cb.gone
 	cb.mu.Unlock()
 	if gone {
-		return "", errors.New("the compositor took the clipboard away")
+		return "", nil, errors.New("the compositor took the clipboard away")
 	}
-	mime := ""
-	for _, want := range textTypes {
+	for _, want := range wantMimes {
 		for _, t := range types {
-			if t == want && mime == "" {
+			if t == want {
 				mime = want
+				break
 			}
+		}
+		if mime != "" {
+			break
 		}
 	}
 	if offer == 0 || mime == "" {
-		return "", nil
+		return "", nil, nil
 	}
 	var p [2]int
 	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	err := cb.c.send(offer, 0, new(wlRequest).str(mime).fd(p[1])) // receive
+	err = cb.c.send(offer, 0, new(wlRequest).str(mime).fd(p[1])) // receive
 	syscall.Close(p[1])
 	if err != nil {
 		syscall.Close(p[0])
-		return "", err
+		return "", nil, err
 	}
 	syscall.SetNonblock(p[0], true)
 	r := os.NewFile(uintptr(p[0]), "clipboard")
 	defer r.Close()
 	r.SetReadDeadline(time.Now().Add(cb.timeout))
-	data, err := io.ReadAll(io.LimitReader(r, maxClipboard+1))
+	data, err = io.ReadAll(io.LimitReader(r, int64(limit)+1))
 	switch {
 	case errors.Is(err, os.ErrDeadlineExceeded):
-		return "", errClipboardTimeout
+		return "", nil, errClipboardTimeout
 	case err != nil:
+		return "", nil, err
+	case len(data) > limit:
+		return "", nil, tooBigErr
+	}
+	return mime, data, nil
+}
+
+// Text returns the selection's text: our own while we hold it, else what
+// its owner writes into a pipe, "" when the selection is empty or not text.
+func (cb *WlClipboard) Text() (string, error) {
+	cb.mu.Lock()
+	if cb.source != 0 {
+		var text string
+		if cb.kind == clipText {
+			text = string(cb.data)
+		}
+		cb.mu.Unlock()
+		return text, nil
+	}
+	cb.mu.Unlock()
+	mime, data, err := cb.readOffer(textTypes, maxClipboard, errClipboardTooBig)
+	if err != nil || mime == "" {
 		return "", err
-	case len(data) > maxClipboard:
-		return "", errClipboardTooBig
 	}
 	text := string(data)
 	if mime == "STRING" {
 		text = fromLatin1(data)
 	}
-	return strings.ToValidUTF8(text, "�"), nil
+	return strings.ToValidUTF8(text, "\uFFFD"), nil
 }
+
+// Image returns the selection's PNG image, or nil when it holds none.
+func (cb *WlClipboard) Image() ([]byte, error) {
+	cb.mu.Lock()
+	if cb.source != 0 {
+		var img []byte
+		if cb.kind == clipImage {
+			img = bytes.Clone(cb.data)
+		}
+		cb.mu.Unlock()
+		return img, nil
+	}
+	cb.mu.Unlock()
+	mime, data, err := cb.readOffer(imageTypes, maxClipboardImage, errImageTooBig)
+	if err != nil || mime == "" || len(data) == 0 {
+		return nil, err
+	}
+	if err := validatePNG(data); err != nil {
+		return nil, nil
+	}
+	return data, nil
+}
+
+// Files returns existing regular file paths from the selection, or nil when
+// it holds none.
+func (cb *WlClipboard) Files() ([]string, error) {
+	cb.mu.Lock()
+	if cb.source != 0 {
+		var files []string
+		if cb.kind == clipFiles {
+			files = filterRegularFiles(cb.files)
+		}
+		cb.mu.Unlock()
+		return files, nil
+	}
+	cb.mu.Unlock()
+	mime, data, err := cb.readOffer(fileTypes, maxClipboard, errClipboardTooBig)
+	if err != nil || mime == "" || len(data) == 0 {
+		return nil, err
+	}
+	return filterRegularFiles(parseURIList(data)), nil
+}
+
+var (
+	_ Clipboard      = (*WlClipboard)(nil)
+	_ ImageClipboard = (*WlClipboard)(nil)
+	_ FileClipboard  = (*WlClipboard)(nil)
+)

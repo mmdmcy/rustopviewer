@@ -4,6 +4,21 @@
 
 ### Added
 
+- Bidirectional file transfer and clipboard images:
+  - Viewer-to-host file uploads (`POST /files/upload`, up to 256 MB per file)
+    via drag-and-drop, **Send file**, or pasting copied files with Ctrl+V / ⌘V.
+    Streams into the host's `Downloads` folder without overwriting existing
+    files and places the saved files on the host clipboard (`text/uri-list` +
+    `x-special/gnome-copied-files` on Linux X11/Wayland, `CF_HDROP` on Windows,
+    `NSPasteboard` file URLs on macOS).
+  - Host-to-viewer file downloads (`GET /files/download?id=TOKEN`): reads
+    copied host file paths on demand (no background pasteboard polling) and
+    offers a one-click download bar in the viewer using per-session tokens.
+  - Bidirectional PNG clipboard images (`POST /clipboard/image`,
+    `POST /clipboard/image/get`, up to 16 MB) across Linux X11/Wayland
+    (`image/png`), Windows (`CF_DIB` + registered `PNG`), and macOS
+    (`osascript` `«class PNGf»`), with fallback preview/download when the
+    browser refuses clipboard writes.
 - Wayland hosts: Hyprland, sway and other compositors that offer the
   wlroots-style protocols. RustOp Viewer speaks the Wayland protocol over
   the compositor's socket itself: the screen through

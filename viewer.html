@@ -8,14 +8,26 @@
 </head>
 <body>
 <img id="screen" alt="remote screen" draggable="false">
-<div id="bar" hidden>
-  <button id="paste" type="button" title="Send this computer's clipboard to the remote and paste it there (Ctrl+V does the same)">Paste here</button>
-  <button id="copy" type="button" title="Put the remote's clipboard on this computer (copying on the remote does the same)">Copy from remote</button>
+<div id="dropzone" hidden><div>Drop files to send to remote</div></div>
+<div id="bar">
+  <button id="paste" type="button" hidden title="Send this computer's clipboard to the remote and paste it there (Ctrl+V / ⌘V does the same)">Paste here</button>
+  <button id="copy" type="button" hidden title="Get the remote's clipboard (text, image or copied files)">Copy from remote</button>
+  <button id="sendfile" type="button" title="Send files to the remote (or drag and drop onto the screen)">Send file</button>
+  <input id="fileinput" type="file" multiple hidden>
+</div>
+<div id="downloads" hidden>
+  <div class="dlhead"><span>Remote files</span><button id="dlclose" type="button" aria-label="Dismiss">×</button></div>
+  <div id="dllist"></div>
 </div>
 <div id="clip" hidden>
   <p id="clipnote"></p>
   <textarea id="cliptext" spellcheck="false" aria-label="clipboard text"></textarea>
-  <div><button id="clipsend" type="button">Send to remote</button> <button id="clipclose" type="button">Close</button></div>
+  <img id="clipimg" alt="remote clipboard image" hidden>
+  <div>
+    <a id="clipimgdl" class="btn" download="clipboard.png" hidden>Download PNG</a>
+    <button id="clipsend" type="button">Send to remote</button>
+    <button id="clipclose" type="button">Close</button>
+  </div>
 </div>
 <div id="status">connecting…</div>
 <script src="/viewer.js"></script>

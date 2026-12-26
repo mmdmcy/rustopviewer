@@ -1,6 +1,6 @@
 # RustOp Viewer
 
-Shows a device's desktop in a browser over SSH, and sends mouse, keyboard and clipboard text back. Linux (X11 and Wayland), Windows and macOS hosts; the viewer is any current browser.
+Shows a device's desktop in a browser over SSH, and carries mouse, keyboard, clipboard (text and PNG images) and files both ways. Linux (X11 and Wayland), Windows and macOS hosts; the viewer is any current browser.
 
 It does not listen on the network: it serves on a Unix socket that only its user can open, or on a loopback address. It runs only while the SSH session is open.
 

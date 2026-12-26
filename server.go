@@ -2,7 +2,7 @@ package main
 
 // The viewer's web side. Every request must name a loopback host (no DNS
 // rebinding), every page but the key exchange needs the session cookie,
-// and input must be a same-origin JSON POST, so a web page elsewhere on
+// and mutating requests must be same-origin, so a web page elsewhere on
 // the machine cannot watch or drive the screen.
 
 import (
@@ -15,9 +15,12 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -33,8 +36,8 @@ var viewerJS []byte
 //go:embed viewer.css
 var viewerCSS []byte
 
-// Screen is what the server shows and drives: an X11 display, or macOS's
-// Screen Sharing (rfb.go).
+// Screen is what the server shows and drives: an X11 display, Wayland
+// output, Windows desktop, or macOS Screen Sharing (rfb.go).
 type Screen interface {
 	Size() (int, int)
 	Capture() ([]byte, error)
@@ -43,7 +46,8 @@ type Screen interface {
 	Key(sym uint32, down, shiftHeld bool) error
 }
 
-// Clipboard is the host's clipboard, text only.
+// Clipboard is the host's clipboard, text at minimum; backends may also
+// implement ImageClipboard and FileClipboard.
 type Clipboard interface {
 	SetText(text string) error
 	Text() (string, error)
@@ -65,10 +69,12 @@ const (
 )
 
 type Server struct {
-	key    string
-	screen Screen
-	clip   Clipboard     // nil when the host has none
-	poke   chan struct{} // input came: capture at full rate again
+	key        string
+	screen     Screen
+	clip       Clipboard // nil when the host has none
+	poke       chan struct{}
+	receiveDir string // override in tests; empty uses defaultReceiveDir()
+	downloads  *fileRegistry
 
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -79,10 +85,23 @@ type Server struct {
 }
 
 func NewServer(key string, screen Screen, clip Clipboard) *Server {
-	s := &Server{key: key, screen: screen, clip: clip, poke: make(chan struct{}, 1)}
+	s := &Server{
+		key:       key,
+		screen:    screen,
+		clip:      clip,
+		poke:      make(chan struct{}, 1),
+		downloads: newFileRegistry(maxDownloadTokens),
+	}
 	s.cond = sync.NewCond(&s.mu)
 	go s.captureLoop()
 	return s
+}
+
+func (s *Server) uploadDir() string {
+	if s.receiveDir != "" {
+		return s.receiveDir
+	}
+	return defaultReceiveDir()
 }
 
 // captureLoop grabs the screen while someone watches, and publishes a new
@@ -193,7 +212,7 @@ func sameOrigin(r *http.Request) bool {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
 	if !isLoopbackHost(r.Host) || !sameOrigin(r) {
@@ -228,8 +247,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		errText := s.lastErr
 		s.mu.Unlock()
+		_, hasImage := s.clip.(ImageClipboard)
+		_, hasFiles := s.clip.(FileClipboard)
 		h.Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"width": width, "height": height, "error": errText, "clipboard": s.clip != nil, "os": runtime.GOOS})
+		json.NewEncoder(w).Encode(map[string]any{
+			"width":          width,
+			"height":         height,
+			"error":          errText,
+			"clipboard":      s.clip != nil,
+			"clipboardImage": hasImage,
+			"clipboardFiles": hasFiles,
+			"files":          true,
+			"os":             runtime.GOOS,
+		})
 	case r.URL.Path == "/stream" && r.Method == http.MethodGet:
 		s.stream(w, r)
 	case r.URL.Path == "/input" && r.Method == http.MethodPost:
@@ -238,6 +268,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.clipboardSet(w, r)
 	case r.URL.Path == "/clipboard/get" && r.Method == http.MethodPost:
 		s.clipboardGet(w, r)
+	case r.URL.Path == "/clipboard/image" && r.Method == http.MethodPost:
+		s.clipboardImageSet(w, r)
+	case r.URL.Path == "/clipboard/image/get" && r.Method == http.MethodPost:
+		s.clipboardImageGet(w, r)
+	case r.URL.Path == "/files/upload" && r.Method == http.MethodPost:
+		s.filesUpload(w, r)
+	case r.URL.Path == "/files/download" && r.Method == http.MethodGet:
+		s.filesDownload(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -333,8 +371,7 @@ func (s *Server) input(w http.ResponseWriter, r *http.Request) {
 
 // clipboardSet makes the viewer's text the host's clipboard, so the next
 // paste on the host pastes it; clipboardGet hands the host's clipboard
-// text to the viewer. Both are same-origin JSON POSTs like /input, so the
-// text is never in a URL, and nothing here logs it.
+// text (and any copied files or image availability) to the viewer.
 func (s *Server) clipboardSet(w http.ResponseWriter, r *http.Request) {
 	if !s.clipboardReady(w, r) {
 		return
@@ -369,8 +406,177 @@ func (s *Server) clipboardGet(w http.ResponseWriter, r *http.Request) {
 		clipboardError(w, err)
 		return
 	}
+	resp := struct {
+		Text     string     `json:"text"`
+		Files    []fileItem `json:"files,omitempty"`
+		HasImage bool       `json:"hasImage,omitempty"`
+	}{Text: text}
+
+	if fc, ok := s.clip.(FileClipboard); ok {
+		if paths, ferr := fc.Files(); ferr == nil && len(paths) > 0 {
+			resp.Files = s.downloads.Register(paths)
+		}
+	}
+	if text == "" && len(resp.Files) == 0 {
+		if ic, ok := s.clip.(ImageClipboard); ok {
+			if img, ierr := ic.Image(); ierr == nil && len(img) > 0 {
+				resp.HasImage = true
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"text": text})
+	json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) clipboardImageSet(w http.ResponseWriter, r *http.Request) {
+	ic, ok := s.clip.(ImageClipboard)
+	if !ok {
+		http.Error(w, "this host does not support image clipboard", http.StatusNotImplemented)
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "image/png") {
+		http.Error(w, "PNG only", http.StatusUnsupportedMediaType)
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxClipboardImage+1))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge) || len(data) > maxClipboardImage:
+		http.Error(w, errImageTooBig.Error(), http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
+		http.Error(w, "could not read image", http.StatusBadRequest)
+		return
+	}
+	if err := ic.SetImage(data); err != nil {
+		clipboardError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) clipboardImageGet(w http.ResponseWriter, r *http.Request) {
+	ic, ok := s.clip.(ImageClipboard)
+	if !ok {
+		http.Error(w, "this host does not support image clipboard", http.StatusNotImplemented)
+		return
+	}
+	if !jsonOnly(w, r) {
+		return
+	}
+	data, err := ic.Image()
+	if err != nil {
+		clipboardError(w, err)
+		return
+	}
+	if len(data) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Write(data)
+}
+
+// filesUpload streams uploaded files into the host's receive directory
+// without overwriting existing files, and puts them on the host clipboard
+// when supported so pasting works right away.
+func (s *Server) filesUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-ROV-Upload") != "1" {
+		http.Error(w, "missing upload header", http.StatusBadRequest)
+		return
+	}
+	mr, err := r.MultipartReader()
+	if err != nil {
+		http.Error(w, "multipart/form-data required", http.StatusUnsupportedMediaType)
+		return
+	}
+	dir := s.uploadDir()
+	type uploaded struct {
+		Name string `json:"name"`
+		Size int64  `json:"size"`
+	}
+	var saved []uploaded
+	var paths []string
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			http.Error(w, "bad upload stream", http.StatusBadRequest)
+			return
+		}
+		if part.FileName() == "" {
+			part.Close()
+			continue
+		}
+		if len(saved) >= maxUploadFiles {
+			part.Close()
+			http.Error(w, errTooManyFiles.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		savedPath, finalName, n, saveErr := saveUploadedFile(dir, part.FileName(), part, maxUploadFile)
+		part.Close()
+		if saveErr != nil {
+			if errors.Is(saveErr, errFileTooBig) {
+				http.Error(w, saveErr.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, saveErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		saved = append(saved, uploaded{Name: finalName, Size: n})
+		paths = append(paths, savedPath)
+	}
+	if len(saved) == 0 {
+		http.Error(w, "no files in upload", http.StatusBadRequest)
+		return
+	}
+	clipSet := false
+	if r.URL.Query().Get("clipboard") != "0" {
+		if fc, ok := s.clip.(FileClipboard); ok {
+			if err := fc.SetFiles(paths); err == nil {
+				clipSet = true
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"dir":       dir,
+		"files":     saved,
+		"clipboard": clipSet,
+	})
+}
+
+// filesDownload serves a single host file previously registered from the
+// host clipboard, streaming it as a browser download.
+func (s *Server) filesDownload(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	path, ok := s.downloads.Lookup(id)
+	if !ok {
+		http.Error(w, "unknown or expired file", http.StatusNotFound)
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		http.Error(w, "file is no longer available", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.Error(w, "not a regular file", http.StatusNotFound)
+		return
+	}
+	name := sanitizeFilename(filepath.Base(path))
+	disp := mime.FormatMediaType("attachment", map[string]string{"filename": name})
+	if disp == "" {
+		disp = `attachment; filename="file"`
+	}
+	w.Header().Set("Content-Disposition", disp)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, name, info.ModTime(), f)
 }
 
 func (s *Server) clipboardReady(w http.ResponseWriter, r *http.Request) bool {
@@ -382,11 +588,14 @@ func (s *Server) clipboardReady(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // clipboardError answers with the error's own words, which never hold the
-// clipboard's text.
+// clipboard's data.
 func clipboardError(w http.ResponseWriter, err error) {
 	status := http.StatusBadGateway
-	if errors.Is(err, errClipboardTooBig) {
+	switch {
+	case errors.Is(err, errClipboardTooBig), errors.Is(err, errImageTooBig):
 		status = http.StatusRequestEntityTooLarge
+	case errors.Is(err, errImageInvalid):
+		status = http.StatusBadRequest
 	}
 	http.Error(w, err.Error(), status)
 }

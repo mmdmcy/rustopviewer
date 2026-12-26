@@ -1,17 +1,18 @@
 package main
 
 // The X11 clipboard, on a connection of its own. To paste into the remote,
-// RustOp Viewer owns the CLIPBOARD selection and hands its text to any
-// program that asks (SelectionRequest for TARGETS, UTF8_STRING, TEXT or
-// STRING). To copy from the remote, it asks the selection's owner for its
-// text (ConvertSelection, then the property, in pieces when the owner uses
-// INCR). Text only, at most maxClipboard bytes either way, never logged.
+// RustOp Viewer owns the CLIPBOARD selection and hands its text, PNG image
+// or file list to any program that asks (SelectionRequest). To copy from
+// the remote, it asks the selection's owner via ConvertSelection and reads
+// the property (in pieces when the owner uses INCR). Never logged.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,19 +40,33 @@ const (
 	propertyChangeMask = 0x400000
 )
 
+type clipKind uint8
+
+const (
+	clipNone clipKind = iota
+	clipText
+	clipImage
+	clipFiles
+)
+
 // X11Clipboard is the host's clipboard. One goroutine (run) does all of
 // its X work, so requests, replies and events need no locks; callers hand
 // it jobs.
 type X11Clipboard struct {
-	x       *X11
-	window  uint32 // an unmapped input-only window that owns the selection
-	atoms   struct{ clipboard, utf8, text, targets, incr, transfer uint32 }
+	x      *X11
+	window uint32 // an unmapped input-only window that owns the selection
+	atoms  struct {
+		clipboard, utf8, text, targets, incr, transfer uint32
+		imagePNG, uriList, gnomeFiles                  uint32
+	}
 	packets chan []byte // from the X server: replies, errors and events
 	jobs    chan func()
 	closed  chan struct{}
 	backlog [][]byte // notifications that arrived during a round trip
-	owned   bool     // we own CLIPBOARD and offer text
-	text    []byte
+	owned   bool     // we own CLIPBOARD and offer data
+	kind    clipKind
+	text    []byte   // UTF-8 text, PNG bytes, or newline-joined file paths
+	files   []string // offered file paths when kind == clipFiles
 	timeout time.Duration
 }
 
@@ -84,8 +99,15 @@ func newX11Clipboard(x *X11) (*X11Clipboard, error) {
 		name string
 		atom *uint32
 	}{
-		{"CLIPBOARD", &c.atoms.clipboard}, {"UTF8_STRING", &c.atoms.utf8}, {"TEXT", &c.atoms.text},
-		{"TARGETS", &c.atoms.targets}, {"INCR", &c.atoms.incr}, {"RUSTOPVIEWER_CLIPBOARD", &c.atoms.transfer},
+		{"CLIPBOARD", &c.atoms.clipboard},
+		{"UTF8_STRING", &c.atoms.utf8},
+		{"TEXT", &c.atoms.text},
+		{"TARGETS", &c.atoms.targets},
+		{"INCR", &c.atoms.incr},
+		{"RUSTOPVIEWER_CLIPBOARD", &c.atoms.transfer},
+		{"image/png", &c.atoms.imagePNG},
+		{"text/uri-list", &c.atoms.uriList},
+		{"x-special/gnome-copied-files", &c.atoms.gnomeFiles},
 	} {
 		reply, err := c.roundTrip(internAtom(a.name), deadline)
 		if err != nil {
@@ -107,6 +129,22 @@ func newX11Clipboard(x *X11) (*X11Clipboard, error) {
 	return c, nil
 }
 
+func (c *X11Clipboard) claimOwnership(deadline time.Time) error {
+	if err := c.send(request32(22, 0, c.window, c.atoms.clipboard, 0)); err != nil { // SetSelectionOwner
+		return err
+	}
+	reply, err := c.roundTrip(request32(23, 0, c.atoms.clipboard), deadline) // GetSelectionOwner
+	if err != nil {
+		return err
+	}
+	if le.Uint32(reply[8:]) != c.window {
+		c.owned, c.kind, c.text, c.files = false, clipNone, nil, nil
+		return errors.New("the X server did not hand the clipboard to RustOp Viewer")
+	}
+	c.owned = true
+	return nil
+}
+
 // SetText makes text the host's clipboard: we own CLIPBOARD and answer
 // whoever pastes, until another program takes it over.
 func (c *X11Clipboard) SetText(text string) error {
@@ -115,19 +153,47 @@ func (c *X11Clipboard) SetText(text string) error {
 	}
 	data := []byte(strings.ReplaceAll(text, "\r\n", "\n")) // X11 text ends lines with \n
 	return c.do(func() error {
-		deadline := time.Now().Add(c.timeout)
-		if err := c.send(request32(22, 0, c.window, c.atoms.clipboard, 0)); err != nil { // SetSelectionOwner
+		if err := c.claimOwnership(time.Now().Add(c.timeout)); err != nil {
 			return err
 		}
-		reply, err := c.roundTrip(request32(23, 0, c.atoms.clipboard), deadline) // GetSelectionOwner
-		if err != nil {
+		c.kind, c.text, c.files = clipText, data, nil
+		return nil
+	})
+}
+
+// SetImage makes a PNG image the host's clipboard.
+func (c *X11Clipboard) SetImage(pngData []byte) error {
+	if err := validatePNG(pngData); err != nil {
+		return err
+	}
+	data := bytes.Clone(pngData)
+	return c.do(func() error {
+		if err := c.claimOwnership(time.Now().Add(c.timeout)); err != nil {
 			return err
 		}
-		if le.Uint32(reply[8:]) != c.window {
-			c.owned, c.text = false, nil
-			return errors.New("the X server did not hand the clipboard to RustOp Viewer")
+		c.kind, c.text, c.files = clipImage, data, nil
+		return nil
+	})
+}
+
+// SetFiles makes local file paths the host's clipboard (offered as
+// text/uri-list, x-special/gnome-copied-files and newline-joined paths).
+func (c *X11Clipboard) SetFiles(paths []string) error {
+	var clean []string
+	for _, p := range paths {
+		if p != "" {
+			clean = append(clean, p)
 		}
-		c.owned, c.text = true, data
+	}
+	if len(clean) == 0 {
+		return errors.New("no files to place on the clipboard")
+	}
+	joined := []byte(strings.Join(clean, "\n"))
+	return c.do(func() error {
+		if err := c.claimOwnership(time.Now().Add(c.timeout)); err != nil {
+			return err
+		}
+		c.kind, c.text, c.files = clipFiles, joined, slices.Clone(clean)
 		return nil
 	})
 }
@@ -137,16 +203,37 @@ func (c *X11Clipboard) SetText(text string) error {
 func (c *X11Clipboard) Text() (string, error) {
 	var text string
 	err := c.do(func() (err error) {
-		text, err = c.read()
+		text, err = c.readText()
 		return err
 	})
 	return text, err
 }
 
+// Image returns the host clipboard's PNG image, or nil when it holds none.
+func (c *X11Clipboard) Image() ([]byte, error) {
+	var img []byte
+	err := c.do(func() (err error) {
+		img, err = c.readImage()
+		return err
+	})
+	return img, err
+}
+
+// Files returns existing regular file paths on the host clipboard, or nil
+// when it holds none.
+func (c *X11Clipboard) Files() ([]string, error) {
+	var paths []string
+	err := c.do(func() (err error) {
+		paths, err = c.readFiles()
+		return err
+	})
+	return paths, err
+}
+
 // Close ends the connection; the X server drops our selection with it.
 func (c *X11Clipboard) Close() error { return c.x.Close() }
 
-func (c *X11Clipboard) read() (string, error) {
+func (c *X11Clipboard) readText() (string, error) {
 	deadline := time.Now().Add(c.timeout)
 	reply, err := c.roundTrip(request32(23, 0, c.atoms.clipboard), deadline)
 	if err != nil {
@@ -156,10 +243,13 @@ func (c *X11Clipboard) read() (string, error) {
 	case atomNone:
 		return "", nil
 	case c.window:
-		return string(c.text), nil
+		if c.kind == clipText {
+			return string(c.text), nil
+		}
+		return "", nil
 	}
 	for _, target := range []uint32{c.atoms.utf8, atomString} {
-		data, typ, err := c.convert(target, deadline)
+		data, typ, err := c.convert(target, maxClipboard, errClipboardTooBig, deadline)
 		if err != nil {
 			return "", err
 		}
@@ -183,9 +273,67 @@ func (c *X11Clipboard) read() (string, error) {
 	return "", nil // the owner holds something else (an image, files)
 }
 
-// convert asks the clipboard's owner for its text as target and reads it
+func (c *X11Clipboard) readImage() ([]byte, error) {
+	deadline := time.Now().Add(c.timeout)
+	reply, err := c.roundTrip(request32(23, 0, c.atoms.clipboard), deadline)
+	if err != nil {
+		return nil, err
+	}
+	switch le.Uint32(reply[8:]) {
+	case atomNone:
+		return nil, nil
+	case c.window:
+		if c.kind == clipImage {
+			return bytes.Clone(c.text), nil
+		}
+		return nil, nil
+	}
+	data, typ, err := c.convert(c.atoms.imagePNG, maxClipboardImage, errImageTooBig, deadline)
+	if err != nil {
+		return nil, err
+	}
+	if typ != c.atoms.imagePNG || len(data) == 0 {
+		return nil, nil
+	}
+	if err := validatePNG(data); err != nil {
+		return nil, nil
+	}
+	return data, nil
+}
+
+func (c *X11Clipboard) readFiles() ([]string, error) {
+	deadline := time.Now().Add(c.timeout)
+	reply, err := c.roundTrip(request32(23, 0, c.atoms.clipboard), deadline)
+	if err != nil {
+		return nil, err
+	}
+	switch le.Uint32(reply[8:]) {
+	case atomNone:
+		return nil, nil
+	case c.window:
+		if c.kind == clipFiles {
+			return filterRegularFiles(c.files), nil
+		}
+		return nil, nil
+	}
+	for _, target := range []uint32{c.atoms.uriList, c.atoms.gnomeFiles} {
+		data, typ, err := c.convert(target, maxClipboard, errClipboardTooBig, deadline)
+		if err != nil {
+			return nil, err
+		}
+		if typ != target || len(data) == 0 {
+			continue
+		}
+		if paths := filterRegularFiles(parseURIList(data)); len(paths) > 0 {
+			return paths, nil
+		}
+	}
+	return nil, nil
+}
+
+// convert asks the clipboard's owner for its data as target and reads it
 // from our window. typ is None when the owner refused.
-func (c *X11Clipboard) convert(target uint32, deadline time.Time) (data []byte, typ uint32, err error) {
+func (c *X11Clipboard) convert(target uint32, limit int, tooBigErr error, deadline time.Time) (data []byte, typ uint32, err error) {
 	if err := c.send(request32(24, 0, c.window, c.atoms.clipboard, target, c.atoms.transfer, 0)); err != nil { // ConvertSelection
 		return nil, 0, err
 	}
@@ -198,22 +346,22 @@ func (c *X11Clipboard) convert(target uint32, deadline time.Time) (data []byte, 
 	if le.Uint32(notify[20:]) == atomNone {
 		return nil, atomNone, nil
 	}
-	typ, data, over, err := c.takeProperty(deadline)
+	typ, data, over, err := c.takeProperty(deadline, limit)
 	if err != nil || typ != c.atoms.incr {
 		if err == nil && over {
-			err = errClipboardTooBig
+			err = tooBigErr
 		}
 		return data, typ, err
 	}
 	// INCR: every time we delete the property the owner writes the next
-	// piece, and an empty piece ends it. Text over the limit is still read
+	// piece, and an empty piece ends it. Data over the limit is still read
 	// to the end and dropped, so the owner finishes cleanly.
 	var size uint32 // the owner's lower bound
 	if len(data) >= 4 {
 		size = le.Uint32(data)
 	}
-	tooBig := size > maxClipboard
-	text := make([]byte, 0, min(size, maxClipboard))
+	tooBig := int(size) > limit
+	buf := make([]byte, 0, min(int(size), limit))
 	for {
 		_, err := c.waitEvent(func(p []byte) bool {
 			return p[0]&0x7f == evPropertyNotify && le.Uint32(p[4:]) == c.window &&
@@ -222,7 +370,7 @@ func (c *X11Clipboard) convert(target uint32, deadline time.Time) (data []byte, 
 		if err != nil {
 			return nil, 0, err
 		}
-		pieceType, piece, over, err := c.takeProperty(deadline)
+		pieceType, piece, over, err := c.takeProperty(deadline, limit)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -230,24 +378,24 @@ func (c *X11Clipboard) convert(target uint32, deadline time.Time) (data []byte, 
 			break
 		}
 		typ = pieceType
-		if over || len(text)+len(piece) > maxClipboard {
-			tooBig, text = true, nil
+		if over || len(buf)+len(piece) > limit {
+			tooBig, buf = true, nil
 		}
 		if !tooBig {
-			text = append(text, piece...)
+			buf = append(buf, piece...)
 		}
 	}
 	if tooBig {
-		return nil, 0, errClipboardTooBig
+		return nil, 0, tooBigErr
 	}
-	return text, typ, nil
+	return buf, typ, nil
 }
 
 // takeProperty reads and deletes our window's transfer property: its
-// type, its data (up to a little over maxClipboard) and whether it held
-// more than maxClipboard.
-func (c *X11Clipboard) takeProperty(deadline time.Time) (typ uint32, data []byte, over bool, err error) {
-	reply, err := c.roundTrip(request32(20, 1, c.window, c.atoms.transfer, 0, 0, maxClipboard/4+1), deadline) // GetProperty, delete
+// type, its data (up to a little over limit) and whether it held more
+// than limit.
+func (c *X11Clipboard) takeProperty(deadline time.Time, limit int) (typ uint32, data []byte, over bool, err error) {
+	reply, err := c.roundTrip(request32(20, 1, c.window, c.atoms.transfer, 0, 0, uint32(limit/4+1)), deadline) // GetProperty, delete
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -259,7 +407,7 @@ func (c *X11Clipboard) takeProperty(deadline time.Time) (typ uint32, data []byte
 		over = true
 		err = c.send(request32(19, 0, c.window, c.atoms.transfer)) // DeleteProperty
 	}
-	return le.Uint32(reply[8:]), reply[32 : 32+n], over || n > maxClipboard, err
+	return le.Uint32(reply[8:]), reply[32 : 32+n], over || n > limit, err
 }
 
 // event serves what other programs ask of the clipboard's owner, and
@@ -270,7 +418,7 @@ func (c *X11Clipboard) event(p []byte) bool {
 		c.answer(p[4:28])
 	case evSelectionClear: // another program copied: it owns the clipboard now
 		if le.Uint32(p[12:]) == c.atoms.clipboard {
-			c.owned, c.text = false, nil
+			c.owned, c.kind, c.text, c.files = false, clipNone, nil, nil
 		}
 	default:
 		return false
@@ -278,7 +426,7 @@ func (c *X11Clipboard) event(p []byte) bool {
 	return true
 }
 
-// answer gives a program that pastes our text in the form it asked for,
+// answer gives a program that pastes our data in the form it asked for,
 // or refuses (property None), then tells it with a SelectionNotify.
 func (c *X11Clipboard) answer(request []byte) {
 	when, requestor, selection := le.Uint32(request[0:]), le.Uint32(request[8:]), le.Uint32(request[12:])
@@ -293,19 +441,46 @@ func (c *X11Clipboard) answer(request []byte) {
 }
 
 func (c *X11Clipboard) offer(window, property, target uint32) error {
-	switch target {
-	case c.atoms.targets:
-		list := make([]byte, 0, 16)
-		for _, a := range []uint32{c.atoms.targets, c.atoms.utf8, c.atoms.text, atomString} {
-			list = le.AppendUint32(list, a)
+	switch c.kind {
+	case clipText:
+		switch target {
+		case c.atoms.targets:
+			return c.offerTargets(window, property, c.atoms.targets, c.atoms.utf8, c.atoms.text, atomString)
+		case c.atoms.utf8, c.atoms.text:
+			return c.changeProperty(window, property, c.atoms.utf8, 8, c.text)
+		case atomString:
+			return c.changeProperty(window, property, atomString, 8, toLatin1(c.text))
 		}
-		return c.changeProperty(window, property, atomAtom, 32, list)
-	case c.atoms.utf8, c.atoms.text:
-		return c.changeProperty(window, property, c.atoms.utf8, 8, c.text)
-	case atomString:
-		return c.changeProperty(window, property, atomString, 8, toLatin1(c.text))
+	case clipImage:
+		switch target {
+		case c.atoms.targets:
+			return c.offerTargets(window, property, c.atoms.targets, c.atoms.imagePNG)
+		case c.atoms.imagePNG:
+			return c.changeProperty(window, property, c.atoms.imagePNG, 8, c.text)
+		}
+	case clipFiles:
+		switch target {
+		case c.atoms.targets:
+			return c.offerTargets(window, property, c.atoms.targets, c.atoms.uriList, c.atoms.gnomeFiles, c.atoms.utf8, c.atoms.text, atomString)
+		case c.atoms.uriList:
+			return c.changeProperty(window, property, c.atoms.uriList, 8, formatURIList(c.files))
+		case c.atoms.gnomeFiles:
+			return c.changeProperty(window, property, c.atoms.gnomeFiles, 8, formatGnomeCopiedFiles(c.files))
+		case c.atoms.utf8, c.atoms.text:
+			return c.changeProperty(window, property, c.atoms.utf8, 8, c.text)
+		case atomString:
+			return c.changeProperty(window, property, atomString, 8, toLatin1(c.text))
+		}
 	}
-	return errors.New("not a text target")
+	return errors.New("unsupported clipboard target")
+}
+
+func (c *X11Clipboard) offerTargets(window, property uint32, atoms ...uint32) error {
+	list := make([]byte, 0, 4*len(atoms))
+	for _, a := range atoms {
+		list = le.AppendUint32(list, a)
+	}
+	return c.changeProperty(window, property, atomAtom, 32, list)
 }
 
 // changeProperty sets a property in requests the server accepts: the
@@ -385,7 +560,7 @@ func (c *X11Clipboard) send(parts ...[]byte) error {
 }
 
 // roundTrip sends a request and returns its reply, serving other programs'
-// requests for our text meanwhile; notifications wait in the backlog.
+// requests for our data meanwhile; notifications wait in the backlog.
 func (c *X11Clipboard) roundTrip(b []byte, deadline time.Time) ([]byte, error) {
 	if err := c.send(b); err != nil {
 		return nil, err
@@ -489,3 +664,9 @@ func fromLatin1(data []byte) string {
 	}
 	return string(out)
 }
+
+var (
+	_ Clipboard      = (*X11Clipboard)(nil)
+	_ ImageClipboard = (*X11Clipboard)(nil)
+	_ FileClipboard  = (*X11Clipboard)(nil)
+)
