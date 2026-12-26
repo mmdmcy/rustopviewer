@@ -50,6 +50,8 @@ type wlOutput struct {
 	done          bool
 }
 
+var _ MultiMonitor = (*Wayland)(nil)
+
 // Wayland is a host on a Wayland compositor. Its methods are safe to call
 // from several goroutines.
 type Wayland struct {
@@ -59,22 +61,31 @@ type Wayland struct {
 	globals map[string]wlGlobal
 	shm     uint32
 	seat    uint32
-	out     *wlOutput
 	outputs []*wlOutput
 
-	capture capturer
-	method  string // the capture protocol in use
+	extMgr    uint32
+	extSrcMgr uint32
+	wlrMgr    uint32
+	wlrVer    uint32
 
-	inputMu  sync.Mutex
-	pointer  uint32
-	keyboard *virtualKeyboard
-	start    time.Time
+	captureMu sync.Mutex // serializes Capture and SelectMonitor
+
+	inputMu    sync.Mutex // guards out, output metadata, capture, method, pointer, keyboard
+	out        *wlOutput
+	capture    capturer
+	method     string // the capture protocol in use
+	pointerMgr uint32
+	pointerVer uint32
+	pointer    uint32
+	keyboard   *virtualKeyboard
+	start      time.Time
 }
 
 // capturer reads one output into BGRX pixels.
 type capturer interface {
 	capture() (pixels []byte, width, height int, err error)
 	size() (int, int)
+	close()
 }
 
 // DialWayland connects to the compositor at a socket path and prepares
@@ -196,6 +207,8 @@ func outputNames(outputs []*wlOutput) string {
 // Describe names the compositor's socket, the output and the protocols in
 // use, for serve's start line.
 func (w *Wayland) Describe() string {
+	w.inputMu.Lock()
+	defer w.inputMu.Unlock()
 	name := w.out.name
 	if name == "" {
 		name = "output"
@@ -207,29 +220,141 @@ func (w *Wayland) Describe() string {
 	return text + ")"
 }
 
+// Monitors returns all bound compositor outputs with Primary and Active flags.
+func (w *Wayland) Monitors() []Monitor {
+	w.inputMu.Lock()
+	defer w.inputMu.Unlock()
+	return w.monitorsLocked()
+}
+
+func (w *Wayland) monitorsLocked() []Monitor {
+	primaryIdx := -1
+	for i, o := range w.outputs {
+		if o.x == 0 && o.y == 0 {
+			primaryIdx = i
+			break
+		}
+	}
+	if primaryIdx < 0 && len(w.outputs) > 0 {
+		primaryIdx = 0
+	}
+	out := make([]Monitor, len(w.outputs))
+	for i, o := range w.outputs {
+		out[i] = Monitor{
+			Name:    o.name,
+			X:       int(o.x),
+			Y:       int(o.y),
+			Width:   int(o.width),
+			Height:  int(o.height),
+			Primary: i == primaryIdx,
+			Active:  o == w.out,
+		}
+	}
+	return out
+}
+
+// SelectMonitor switches live capture and virtual pointer targeting to the
+// named output.
+func (w *Wayland) SelectMonitor(name string) error {
+	w.captureMu.Lock()
+	defer w.captureMu.Unlock()
+
+	w.inputMu.Lock()
+	mons := w.monitorsLocked()
+	idx, err := findMonitor(mons, name)
+	if err != nil {
+		w.inputMu.Unlock()
+		return err
+	}
+	target := w.outputs[idx]
+	if target == w.out {
+		w.inputMu.Unlock()
+		return nil
+	}
+	w.inputMu.Unlock()
+
+	newCap, newMethod, err := w.newCaptureFor(target)
+	if err != nil {
+		return err
+	}
+	var newPtr uint32
+	if w.pointerMgr != 0 && w.seat != 0 {
+		newPtr, err = w.newPointerFor(target)
+		if err != nil {
+			newCap.close()
+			return err
+		}
+		if err := w.c.roundTrip(5 * time.Second); err != nil {
+			newCap.close()
+			return err
+		}
+	}
+
+	w.inputMu.Lock()
+	oldCap := w.capture
+	oldPtr := w.pointer
+	w.out = target
+	w.capture = newCap
+	w.method = newMethod
+	if newPtr != 0 {
+		w.pointer = newPtr
+	}
+	if oldPtr != 0 && newPtr != 0 {
+		w.c.send(oldPtr, 8, nil) // zwlr_virtual_pointer_v1.destroy
+	}
+	w.inputMu.Unlock()
+
+	if oldCap != nil {
+		oldCap.close()
+	}
+	return nil
+}
+
 // captureEnv names the capture protocol to use instead of the first the
 // compositor offers: "wlr-screencopy" or "ext-image-copy-capture".
 const captureEnv = "RUSTOPVIEWER_WAYLAND_CAPTURE"
 
 func (w *Wayland) setupCapture() error {
-	var err error
+	c, method, err := w.newCaptureFor(w.out)
+	if err != nil {
+		return err
+	}
+	w.capture, w.method = c, method
+	return nil
+}
+
+func (w *Wayland) newCaptureFor(out *wlOutput) (capturer, string, error) {
 	force := os.Getenv(captureEnv)
 	if force != "" && force != "wlr-screencopy" && force != "ext-image-copy-capture" {
-		return fmt.Errorf("%s is wlr-screencopy or ext-image-copy-capture, not %q", captureEnv, force)
+		return nil, "", fmt.Errorf("%s is wlr-screencopy or ext-image-copy-capture, not %q", captureEnv, force)
 	}
 	if g, ok := w.globals["ext_image_copy_capture_manager_v1"]; ok && force != "wlr-screencopy" {
 		if src, ok := w.globals["ext_output_image_capture_source_manager_v1"]; ok {
-			w.capture, err = newExtCapture(w, g, src)
-			w.method = "ext-image-copy-capture-v1"
-			return err
+			c, err := newExtCapture(w, out, g, src)
+			return c, "ext-image-copy-capture-v1", err
 		}
 	}
 	if g, ok := w.globals["zwlr_screencopy_manager_v1"]; ok && force != "ext-image-copy-capture" {
-		w.capture, err = newWlrCapture(w, g)
-		w.method = "wlr-screencopy-unstable-v1"
-		return err
+		c, err := newWlrCapture(w, out, g)
+		return c, "wlr-screencopy-unstable-v1", err
 	}
-	return errors.New("the compositor offers no screen capture protocol RustOp Viewer speaks (ext-image-copy-capture-v1 or wlr-screencopy-unstable-v1); GNOME and KDE offer screen capture only through the desktop portal")
+	return nil, "", errors.New("the compositor offers no screen capture protocol RustOp Viewer speaks (ext-image-copy-capture-v1 or wlr-screencopy-unstable-v1); GNOME and KDE offer screen capture only through the desktop portal")
+}
+
+func (w *Wayland) newPointerFor(out *wlOutput) (uint32, error) {
+	ptr := w.c.newID(nil)
+	var err error
+	if w.pointerVer >= 2 {
+		// create_virtual_pointer_with_output: absolute motion maps onto
+		// this output alone.
+		err = w.c.send(w.pointerMgr, 2, new(wlRequest).uint(w.seat).uint(out.id).uint(ptr))
+	} else {
+		err = w.c.send(w.pointerMgr, 0, new(wlRequest).uint(w.seat).uint(ptr))
+	}
+	if err != nil {
+		return 0, err
+	}
+	return ptr, nil
 }
 
 func (w *Wayland) setupInput() error {
@@ -244,15 +369,8 @@ func (w *Wayland) setupInput() error {
 	if err != nil {
 		return err
 	}
-	w.pointer = w.c.newID(nil)
-	if version >= 2 {
-		// create_virtual_pointer_with_output: absolute motion maps onto
-		// this output alone.
-		err = w.c.send(manager, 2, new(wlRequest).uint(w.seat).uint(w.out.id).uint(w.pointer))
-	} else {
-		err = w.c.send(manager, 0, new(wlRequest).uint(w.seat).uint(w.pointer))
-	}
-	if err != nil {
+	w.pointerMgr, w.pointerVer = manager, version
+	if w.pointer, err = w.newPointerFor(w.out); err != nil {
 		return err
 	}
 	g, ok = w.globals["zwp_virtual_keyboard_manager_v1"]
@@ -276,12 +394,28 @@ func (w *Wayland) setupInput() error {
 	return w.c.roundTrip(5 * time.Second)
 }
 
-// Size is the output's size in pixels, as the last capture had it.
-func (w *Wayland) Size() (int, int) { return w.capture.size() }
+// Size is the active output's size in pixels, as the last capture had it.
+func (w *Wayland) Size() (int, int) {
+	w.inputMu.Lock()
+	cap := w.capture
+	w.inputMu.Unlock()
+	if cap == nil {
+		return 0, 0
+	}
+	return cap.size()
+}
 
-// Capture returns the output as BGRX bytes, 4 per pixel.
+// Capture returns the active output as BGRX bytes, 4 per pixel.
 func (w *Wayland) Capture() ([]byte, error) {
-	pixels, _, _, err := w.capture.capture()
+	w.captureMu.Lock()
+	defer w.captureMu.Unlock()
+	w.inputMu.Lock()
+	cap := w.capture
+	w.inputMu.Unlock()
+	if cap == nil {
+		return nil, errors.New("no capture protocol is active")
+	}
+	pixels, _, _, err := cap.capture()
 	return pixels, err
 }
 
@@ -455,6 +589,7 @@ type frameResult struct {
 type extCapture struct {
 	w       *Wayland
 	manager uint32
+	source  uint32
 	session uint32
 
 	mu          sync.Mutex
@@ -474,29 +609,55 @@ type extCapture struct {
 	lastH   int
 }
 
-func newExtCapture(w *Wayland, g, sourceGlobal wlGlobal) (*extCapture, error) {
-	manager, _, err := w.c.bind(w.reg, g, 1, nil)
-	if err != nil {
-		return nil, err
+func newExtCapture(w *Wayland, out *wlOutput, g, sourceGlobal wlGlobal) (*extCapture, error) {
+	if w.extMgr == 0 {
+		mgr, _, err := w.c.bind(w.reg, g, 1, nil)
+		if err != nil {
+			return nil, err
+		}
+		w.extMgr = mgr
 	}
-	sources, _, err := w.c.bind(w.reg, sourceGlobal, 1, nil)
-	if err != nil {
-		return nil, err
+	if w.extSrcMgr == 0 {
+		sources, _, err := w.c.bind(w.reg, sourceGlobal, 1, nil)
+		if err != nil {
+			return nil, err
+		}
+		w.extSrcMgr = sources
 	}
 	source := w.c.newID(nil)
-	if err := w.c.send(sources, 0, new(wlRequest).uint(source).uint(w.out.id)); err != nil {
+	if err := w.c.send(w.extSrcMgr, 0, new(wlRequest).uint(source).uint(out.id)); err != nil {
 		return nil, err
 	}
-	x := &extCapture{w: w, manager: manager, constraints: make(chan struct{}, 1)}
+	x := &extCapture{w: w, manager: w.extMgr, source: source, constraints: make(chan struct{}, 1)}
 	x.session = w.c.newID(x.sessionEvent)
 	// options 0: the pointer is left out; the browser shows its own.
-	if err := w.c.send(manager, 0, new(wlRequest).uint(x.session).uint(source).uint(0)); err != nil {
+	if err := w.c.send(w.extMgr, 0, new(wlRequest).uint(x.session).uint(source).uint(0)); err != nil {
 		return nil, err
 	}
 	if err := x.waitConstraints(5 * time.Second); err != nil {
+		x.close()
 		return nil, err
 	}
 	return x, nil
+}
+
+func (x *extCapture) close() {
+	if x.frame != 0 {
+		x.w.c.send(x.frame, 0, nil) // destroy
+		x.frame = 0
+	}
+	if x.buf != nil {
+		x.buf.free(x.w.c)
+		x.buf = nil
+	}
+	if x.session != 0 {
+		x.w.c.send(x.session, 1, nil) // destroy
+		x.session = 0
+	}
+	if x.source != 0 {
+		x.w.c.send(x.source, 0, nil) // destroy
+		x.source = 0
+	}
 }
 
 func (x *extCapture) sessionEvent(op uint16, e *wlEvent) {
@@ -668,6 +829,7 @@ func (x *extCapture) startFrame() error {
 // it once the output has changed (copy_with_damage).
 type wlrCapture struct {
 	w       *Wayland
+	outID   uint32
 	manager uint32
 	version uint32
 
@@ -681,17 +843,31 @@ type wlrCapture struct {
 	lastH int
 }
 
-func newWlrCapture(w *Wayland, g wlGlobal) (*wlrCapture, error) {
-	manager, version, err := w.c.bind(w.reg, g, 3, nil)
-	if err != nil {
-		return nil, err
+func newWlrCapture(w *Wayland, out *wlOutput, g wlGlobal) (*wlrCapture, error) {
+	if w.wlrMgr == 0 {
+		mgr, version, err := w.c.bind(w.reg, g, 3, nil)
+		if err != nil {
+			return nil, err
+		}
+		w.wlrMgr, w.wlrVer = mgr, version
 	}
-	x := &wlrCapture{w: w, manager: manager, version: version}
+	x := &wlrCapture{w: w, outID: out.id, manager: w.wlrMgr, version: w.wlrVer}
 	// The first frame tells the size.
 	if _, _, _, err := x.capture(); err != nil {
+		x.close()
 		return nil, err
 	}
 	return x, nil
+}
+
+func (x *wlrCapture) close() {
+	if x.frame != 0 {
+		x.endFrame()
+	}
+	if x.buf != nil {
+		x.buf.free(x.w.c)
+		x.buf = nil
+	}
 }
 
 func (x *wlrCapture) size() (int, int) {
@@ -739,7 +915,7 @@ func (x *wlrCapture) startFrame() error {
 		}
 	})
 	// capture_output: overlay_cursor 0, the browser shows its own.
-	return x.w.c.send(x.manager, 0, new(wlRequest).uint(x.frame).int(0).uint(x.w.out.id))
+	return x.w.c.send(x.manager, 0, new(wlRequest).uint(x.frame).int(0).uint(x.outID))
 }
 
 func (x *wlrCapture) capture() ([]byte, int, int, error) {

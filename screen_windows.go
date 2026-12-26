@@ -1,7 +1,7 @@
 package main
 
-// A Windows desktop through Windows' own DLLs, no third-party code: the
-// primary monitor read with GDI (BitBlt into a bitmap, GetDIBits out of
+// A Windows desktop through Windows' own DLLs, no third-party code: any
+// attached monitor read with GDI (BitBlt into a bitmap, GetDIBits out of
 // it), mouse and keyboard through SendInput. It must run in the signed-in
 // user's desktop session; over SSH, serve starts it there (session_windows.go).
 
@@ -21,6 +21,8 @@ var (
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
 	procGetSystemMetrics              = user32.NewProc("GetSystemMetrics")
+	procEnumDisplayMonitors           = user32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
 	procGetDC                         = user32.NewProc("GetDC")
 	procReleaseDC                     = user32.NewProc("ReleaseDC")
 	procSendInput                     = user32.NewProc("SendInput")
@@ -44,12 +46,17 @@ var (
 const (
 	smCXScreen          = 0
 	smCYScreen          = 1
+	smXVirtualScreen    = 76
+	smYVirtualScreen    = 77
+	smCXVirtualScreen   = 78
+	smCYVirtualScreen   = 79
 	srcCopy             = 0x00cc0020
 	captureBlt          = 0x40000000 // layered windows too (tooltips, some menus)
 	dibRGBColors        = 0
 	inputMouse          = 0
 	inputKeyboard       = 1
 	mouseMove           = 0x0001
+	mouseVirtualDesk    = 0x4000
 	mouseAbsolute       = 0x8000
 	mouseWheel          = 0x0800
 	mouseHWheel         = 0x1000
@@ -59,6 +66,8 @@ const (
 	keyUnicode          = 0x0004
 	uoiFlags            = 1
 	wsfVisible          = 1
+	monitorInfoFPrimary = 0x00000001
+	cchDeviceName       = 32
 	perMonitorAwareV2   = ^uintptr(3) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, (HANDLE)-4
 	mapVirtualKeyToScan = 0
 )
@@ -92,6 +101,80 @@ type bitmapInfo struct {
 	colors               [1]uint32
 }
 
+type winRect struct {
+	left, top, right, bottom int32
+}
+
+type monitorInfoExW struct {
+	cbSize    uint32
+	rcMonitor winRect
+	rcWork    winRect
+	dwFlags   uint32
+	szDevice  [cchDeviceName]uint16
+}
+
+var (
+	enumMonMu   sync.Mutex
+	enumMonOnce sync.Once
+	enumMonCB   uintptr
+	enumMonList []Monitor
+)
+
+func enumMonitorProc(hMonitor, hdcMonitor, lprcMonitor, dwData uintptr) uintptr {
+	var mi monitorInfoExW
+	mi.cbSize = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		return 1 // continue enumeration
+	}
+	w := int(mi.rcMonitor.right - mi.rcMonitor.left)
+	h := int(mi.rcMonitor.bottom - mi.rcMonitor.top)
+	if w <= 0 || h <= 0 {
+		return 1
+	}
+	name := syscall.UTF16ToString(mi.szDevice[:])
+	if name == "" {
+		name = fmt.Sprintf("DISPLAY%d", len(enumMonList)+1)
+	}
+	enumMonList = append(enumMonList, Monitor{
+		Name:    name,
+		X:       int(mi.rcMonitor.left),
+		Y:       int(mi.rcMonitor.top),
+		Width:   w,
+		Height:  h,
+		Primary: mi.dwFlags&monitorInfoFPrimary != 0,
+	})
+	return 1
+}
+
+func enumerateMonitors() ([]Monitor, error) {
+	enumMonMu.Lock()
+	defer enumMonMu.Unlock()
+	enumMonOnce.Do(func() {
+		enumMonCB = syscall.NewCallback(enumMonitorProc)
+	})
+	enumMonList = nil
+	if procEnumDisplayMonitors.Find() == nil && procGetMonitorInfoW.Find() == nil {
+		procEnumDisplayMonitors.Call(0, 0, enumMonCB, 0)
+	}
+	if len(enumMonList) == 0 {
+		w, _, _ := procGetSystemMetrics.Call(smCXScreen)
+		h, _, _ := procGetSystemMetrics.Call(smCYScreen)
+		if int32(w) <= 0 || int32(h) <= 0 {
+			return nil, errors.New("Windows reports no screen for this session")
+		}
+		return []Monitor{{
+			Name:    `\\.\DISPLAY1`,
+			Width:   int(int32(w)),
+			Height:  int(int32(h)),
+			Primary: true,
+		}}, nil
+	}
+	out := make([]Monitor, len(enumMonList))
+	copy(out, enumMonList)
+	enumMonList = nil
+	return out, nil
+}
+
 // setDPIAware makes Windows give this process real pixels: per-monitor
 // aware (Windows 10 1703 and later), else system aware. Without it a
 // scaled display (125%, 150%) is read shrunk and clicks land off.
@@ -123,11 +206,17 @@ func desktopVisible() bool {
 	return r != 0 && flags.flags&wsfVisible != 0
 }
 
-// winScreen is the primary monitor, its mouse and keyboard.
+var _ MultiMonitor = (*winScreen)(nil)
+
+// winScreen is the active monitor, its mouse and keyboard.
 type winScreen struct {
 	mu            sync.Mutex
+	monitors      []Monitor
+	active        int
+	activeName    string
 	width, height int
 	memDC, bitmap uintptr
+	bmpW, bmpH    int
 	pixels        []byte
 	keys          winKeyboard
 }
@@ -136,19 +225,72 @@ func openWinScreen() (*winScreen, error) {
 	setDPIAware()
 	s := &winScreen{}
 	s.keys.layout = foregroundLayoutKey
-	if err := s.size(); err != nil {
+	s.mu.Lock()
+	err := s.refreshLocked()
+	s.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *winScreen) size() error {
-	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
-	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
-	if int32(w) <= 0 || int32(h) <= 0 {
-		return errors.New("Windows reports no screen for this session")
+func (s *winScreen) refreshLocked() error {
+	mons, err := enumerateMonitors()
+	if err != nil {
+		return err
 	}
-	s.width, s.height = int(int32(w)), int(int32(h))
+	idx := -1
+	if s.activeName != "" {
+		if i, err := findMonitor(mons, s.activeName); err == nil {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		for i, m := range mons {
+			if m.Primary {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	mons[idx].Active = true
+	s.monitors = mons
+	s.active = idx
+	s.activeName = mons[idx].Name
+	s.width = mons[idx].Width
+	s.height = mons[idx].Height
+	return nil
+}
+
+func (s *winScreen) Monitors() []Monitor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.refreshLocked()
+	out := make([]Monitor, len(s.monitors))
+	copy(out, s.monitors)
+	return out
+}
+
+func (s *winScreen) SelectMonitor(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.refreshLocked(); err != nil {
+		return err
+	}
+	idx, err := findMonitor(s.monitors, name)
+	if err != nil {
+		return err
+	}
+	for i := range s.monitors {
+		s.monitors[i].Active = i == idx
+	}
+	s.active = idx
+	s.activeName = s.monitors[idx].Name
+	s.width = s.monitors[idx].Width
+	s.height = s.monitors[idx].Height
 	return nil
 }
 
@@ -162,15 +304,15 @@ func (s *winScreen) Size() (int, int) {
 // almost always.
 var errScreenUnreadable = errors.New("Windows did not let RustOp Viewer read the screen: it is locked, or a secure desktop (a UAC prompt, Ctrl+Alt+Del) is up")
 
-// Capture reads the primary monitor as BGRX, 4 bytes per pixel, into a
+// Capture reads the active monitor as BGRX, 4 bytes per pixel, into a
 // buffer that is reused: it is valid until the next Capture.
 func (s *winScreen) Capture() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w, h := s.width, s.height
-	if err := s.size(); err != nil {
+	if err := s.refreshLocked(); err != nil {
 		return nil, err
 	}
+	mon := s.monitors[s.active]
 	screen, _, _ := procGetDC.Call(0)
 	if screen == 0 {
 		return nil, errScreenUnreadable
@@ -181,17 +323,19 @@ func (s *winScreen) Capture() ([]byte, error) {
 			return nil, errors.New("Windows could not make a drawing context to copy the screen into")
 		}
 	}
-	if s.bitmap == 0 || w != s.width || h != s.height {
+	if s.bitmap == 0 || s.bmpW != s.width || s.bmpH != s.height {
 		if s.bitmap != 0 {
 			procDeleteObject.Call(s.bitmap)
+			s.bitmap, s.bmpW, s.bmpH = 0, 0, 0
 		}
 		if s.bitmap, _, _ = procCreateCompatibleBitmap.Call(screen, uintptr(s.width), uintptr(s.height)); s.bitmap == 0 {
 			return nil, fmt.Errorf("Windows could not make a %dx%d bitmap to copy the screen into", s.width, s.height)
 		}
+		s.bmpW, s.bmpH = s.width, s.height
 		s.pixels = make([]byte, s.width*s.height*4)
 	}
 	old, _, _ := procSelectObject.Call(s.memDC, s.bitmap)
-	copied, _, _ := procBitBlt.Call(s.memDC, 0, 0, uintptr(s.width), uintptr(s.height), screen, 0, 0, srcCopy|captureBlt)
+	copied, _, _ := procBitBlt.Call(s.memDC, 0, 0, uintptr(s.width), uintptr(s.height), screen, uintptr(int32(mon.X)), uintptr(int32(mon.Y)), srcCopy|captureBlt)
 	procSelectObject.Call(s.memDC, old) // GetDIBits wants the bitmap selected nowhere
 	if copied == 0 {
 		return nil, errScreenUnreadable
@@ -215,7 +359,7 @@ func (s *winScreen) Close() {
 	if s.memDC != 0 {
 		procDeleteDC.Call(s.memDC)
 	}
-	s.bitmap, s.memDC = 0, 0
+	s.bitmap, s.memDC, s.bmpW, s.bmpH = 0, 0, 0, 0
 }
 
 func sendInputs(inputs []input) error {
@@ -235,10 +379,22 @@ func mouseEvent(flags, data uint32, dx, dy int32) input {
 	return input{kind: inputMouse, mi: mouseInput{dx: dx, dy: dy, mouseData: data, flags: flags}}
 }
 
-// Move puts the pointer at x, y on the primary monitor.
+// Move puts the pointer at x, y on the active monitor.
 func (s *winScreen) Move(x, y int) error {
-	w, h := s.Size()
-	return sendInputs([]input{mouseEvent(mouseMove|mouseAbsolute, 0, absolute(x, w), absolute(y, h))})
+	s.mu.Lock()
+	var mon Monitor
+	if s.active >= 0 && s.active < len(s.monitors) {
+		mon = s.monitors[s.active]
+	} else {
+		mon = Monitor{Width: s.width, Height: s.height}
+	}
+	s.mu.Unlock()
+	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+	vw, _, _ := procGetSystemMetrics.Call(smCXVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCYVirtualScreen)
+	dx, dy := virtualDesktopMouse(mon, x, y, int(int32(vx)), int(int32(vy)), int(int32(vw)), int(int32(vh)))
+	return sendInputs([]input{mouseEvent(mouseMove|mouseAbsolute|mouseVirtualDesk, 0, dx, dy)})
 }
 
 // Button presses or releases button 1 (left), 2 (middle) or 3 (right);
