@@ -1,11 +1,14 @@
 html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 [hidden] { display: none !important; }
-#screen { width: 100vw; height: 100vh; object-fit: contain; display: block; cursor: default; user-select: none; -webkit-user-drag: none; }
-#status { position: fixed; left: 8px; bottom: 6px; max-width: calc(100vw - 32px); font: 12px system-ui, sans-serif; color: #aaa; background: rgba(0,0,0,.65); padding: 3px 8px; border-radius: 4px; pointer-events: none; }
-#bar { position: fixed; top: 6px; right: 8px; display: flex; gap: 4px; opacity: .45; transition: opacity .15s; z-index: 10; }
+#stage { width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+body.actual #stage { overflow: auto; align-items: flex-start; justify-content: flex-start; }
+#screen, #fallback { max-width: 100vw; max-height: 100vh; width: 100vw; height: 100vh; object-fit: contain; display: block; cursor: default; user-select: none; -webkit-user-drag: none; }
+body.actual #screen, body.actual #fallback { width: auto; height: auto; max-width: none; max-height: none; }
+#status { position: fixed; left: 8px; bottom: 6px; max-width: calc(100vw - 32px); font: 12px system-ui, sans-serif; color: #bbb; background: rgba(0,0,0,.68); padding: 3px 8px; border-radius: 4px; pointer-events: none; z-index: 15; }
+#bar { position: fixed; top: 6px; right: 8px; display: flex; align-items: center; gap: 4px; opacity: .42; transition: opacity .15s; z-index: 10; }
 #bar:hover, #bar:focus-within { opacity: 1; }
-button, .btn { font: 12px system-ui, sans-serif; color: #ddd; background: rgba(32,32,32,.85); border: 1px solid #555; border-radius: 4px; padding: 3px 8px; cursor: pointer; text-decoration: none; display: inline-block; }
-button:hover, .btn:hover { background: rgba(70,70,70,.9); }
+button, .btn, select { font: 12px system-ui, sans-serif; color: #ddd; background: rgba(32,32,32,.88); border: 1px solid #555; border-radius: 4px; padding: 3px 8px; cursor: pointer; text-decoration: none; display: inline-block; }
+button:hover, .btn:hover, select:hover { background: rgba(70,70,70,.92); }
 #dropzone { position: fixed; inset: 0; z-index: 30; background: rgba(10, 14, 24, .72); display: flex; align-items: center; justify-content: center; pointer-events: none; }
 #dropzone div { font: 600 18px system-ui, sans-serif; color: #eef; border: 2px dashed #7aa2f7; border-radius: 10px; padding: 28px 40px; background: rgba(20, 26, 40, .85); }
 #downloads { position: fixed; top: 38px; right: 8px; z-index: 20; width: min(340px, calc(100vw - 32px)); background: #1c1c1c; color: #ddd; border: 1px solid #555; border-radius: 6px; padding: 8px; font: 12px system-ui, sans-serif; }

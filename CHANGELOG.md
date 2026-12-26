@@ -1,9 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 ### Added
 
+- Dirty-tile JPEG delta streaming (`/delta`, `ROV1` binary frames on a
+  64×64 grid, zero heap allocations on unchanged frames) rendered onto an
+  HTML5 `<canvas>` at up to 30 fps when active (dropping to 2 fps when
+  still), with auto-reconnect, live FPS / KB/s telemetry, quality presets
+  (`Fast`, `Balanced`, `Crisp`), Fit / 1:1 toggle, Fullscreen button,
+  upload progress percentage, immediate click/key input flushing, and
+  automatic fallback to `/stream` MJPEG.
+- Multi-monitor enumeration and live monitor switching (`GET /monitors`,
+  `POST /monitor`) on Wayland (`wl_output` + virtual pointer swap) and
+  Windows (`EnumDisplayMonitors` + `MOUSEEVENTF_VIRTUALDESK` coordinates).
 - Bidirectional file transfer and clipboard images:
   - Viewer-to-host file uploads (`POST /files/upload`, up to 256 MB per file)
     via drag-and-drop, **Send file**, or pasting copied files with Ctrl+V / ⌘V.

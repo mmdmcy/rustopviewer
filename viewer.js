@@ -1,30 +1,30 @@
-// RustOp Viewer: shows the remote screen, sends mouse and keyboard input
-// back in small batches, and carries clipboard text, images and files both ways.
+// RustOp Viewer: dirty-tile canvas stream (with MJPEG fallback), low-latency
+// mouse/keyboard input, monitor/quality controls, and bidirectional clipboard
+// text, PNG images and files.
 const $ = (id) => document.getElementById(id);
-const img = $("screen"), status = $("status"), panel = $("clip"), area = $("cliptext");
+const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
+const fallbackImg = $("fallback");
+const status = $("status"), panel = $("clip"), area = $("cliptext");
 const clipImg = $("clipimg"), clipImgDl = $("clipimgdl");
 const dropzone = $("dropzone"), downloads = $("downloads"), dllist = $("dllist"), fileInput = $("fileinput");
+const monitorSelect = $("monitors"), qualitySelect = $("quality"), zoomBtn = $("zoom"), fsBtn = $("fullscreen");
 const MAX_CLIP = 1 << 20;
 const MAX_IMG = 16 << 20;
-let width = 0, height = 0, queue = [], frames = 0, quiet;
-let clipboard = false;      // the host can share text
-let clipboardImage = false; // the host can share PNG images
-let clipboardFiles = false; // the host can set/read clipboard file paths
-let hold = false;           // a paste/upload is updating the remote clipboard: input waits
-let sending = false;        // one input batch at a time, so keys arrive in order
-let known = null;           // last text clipboard both sides agreed on
-let knownFilesKey = "";     // last remote file-list signature offered
-let knownImageSig = "";     // last remote PNG signature copied
-let clipImgURL = "";
-let hostMac = false;
+let width = 0, height = 0, queue = [], quiet;
+let clipboard = false, clipboardImage = false, clipboardFiles = false;
+let hold = false, sending = false;
+let known = null, knownFilesKey = "", knownImageSig = "", clipImgURL = "";
+let hostMac = false, usingFallback = false;
+let statFrames = 0, statBytes = 0, statTiles = 0, statStamp = performance.now(), statusPinned = false;
 const held = new Set();
 const viewerMac = /Mac|iPhone|iPad/.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
 
-function say(text) {
+function say(text, holdMs = 5000) {
   status.textContent = text;
   status.style.display = "";
+  statusPinned = true;
   clearTimeout(quiet);
-  quiet = setTimeout(() => { status.style.display = "none"; }, 6000);
+  quiet = setTimeout(() => { statusPinned = false; }, holdMs);
 }
 
 function fmtSize(n) {
@@ -33,38 +33,199 @@ function fmtSize(n) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function updateMonitors(list) {
+  if (!Array.isArray(list) || list.length <= 1) {
+    monitorSelect.hidden = true;
+    return;
+  }
+  monitorSelect.textContent = "";
+  for (const m of list) {
+    const opt = document.createElement("option");
+    opt.value = m.name;
+    opt.textContent = `${m.name} (${m.width}×${m.height})`;
+    opt.selected = !!m.active;
+    monitorSelect.append(opt);
+  }
+  monitorSelect.hidden = false;
+}
+
 fetch("/info").then((r) => r.json()).then((info) => {
   width = info.width; height = info.height;
+  if (width && height) { canvas.width = width; canvas.height = height; }
   say(`${width}×${height}` + (info.error ? ` · ${info.error}` : ""));
   clipboard = !!info.clipboard;
   clipboardImage = !!info.clipboardImage;
   clipboardFiles = !!info.clipboardFiles;
   hostMac = info.os === "darwin";
+  if (info.quality) qualitySelect.value = info.quality;
+  updateMonitors(info.monitors);
   $("paste").hidden = !clipboard;
   $("copy").hidden = !clipboard;
   if (clipboard) remoteClipboard().then((data) => {
     known = data.text || "";
     if (data.files && data.files.length) knownFilesKey = filesKey(data.files);
   }, () => {});
-});
-img.src = "/stream";
-img.addEventListener("load", () => { frames++; });
+  if (info.delta && typeof createImageBitmap === "function" && window.ReadableStream) {
+    runDeltaLoop();
+  } else {
+    enableFallback();
+  }
+}).catch(() => enableFallback());
 
-function send(event) {
+function enableFallback() {
+  usingFallback = true;
+  canvas.hidden = true;
+  fallbackImg.hidden = false;
+  fallbackImg.src = "/stream";
+}
+
+// Parse and paint ROV1 dirty-tile frames from /delta with auto-reconnect.
+async function runDeltaLoop() {
+  let retryMs = 500;
+  for (;;) {
+    try {
+      const r = await fetch("/delta");
+      if (!r.ok || !r.body) throw new Error(`stream ${r.status}`);
+      retryMs = 500;
+      const reader = r.body.getReader();
+      let buf = new Uint8Array(0);
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const merged = new Uint8Array(buf.byteLength + value.byteLength);
+        merged.set(buf, 0);
+        merged.set(value, buf.byteLength);
+        buf = merged;
+        while (buf.byteLength >= 4) {
+          const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+          const frameLen = view.getUint32(0, false);
+          if (frameLen === 0 || frameLen > 64 << 20) throw new Error("bad frame length");
+          if (buf.byteLength < 4 + frameLen) break;
+          const payload = buf.subarray(4, 4 + frameLen);
+          buf = buf.subarray(4 + frameLen);
+          await paintDeltaFrame(payload);
+        }
+      }
+    } catch (e) {
+      say(`stream reconnecting… (${e.message})`, 3000);
+      await new Promise((res) => setTimeout(res, retryMs));
+      retryMs = Math.min(retryMs * 2, 4000);
+    }
+  }
+}
+
+async function paintDeltaFrame(payload) {
+  if (payload.byteLength < 12) return;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (payload[0] !== 0x52 || payload[1] !== 0x4f || payload[2] !== 0x56 || payload[3] !== 0x31) return;
+  const fw = view.getUint16(6, false);
+  const fh = view.getUint16(8, false);
+  const count = view.getUint16(10, false);
+  if (fw > 0 && fh > 0 && (canvas.width !== fw || canvas.height !== fh)) {
+    canvas.width = fw;
+    canvas.height = fh;
+    width = fw;
+    height = fh;
+  }
+  const tiles = [];
+  let off = 12;
+  for (let i = 0; i < count; i++) {
+    if (off + 12 > payload.byteLength) return;
+    const x = view.getUint16(off, false);
+    const y = view.getUint16(off + 2, false);
+    const tw = view.getUint16(off + 4, false);
+    const th = view.getUint16(off + 6, false);
+    const jlen = view.getUint32(off + 8, false);
+    off += 12;
+    if (off + jlen > payload.byteLength) return;
+    const blob = new Blob([payload.subarray(off, off + jlen)], { type: "image/jpeg" });
+    tiles.push({ x, y, tw, th, blob });
+    off += jlen;
+  }
+  const bitmaps = await Promise.all(tiles.map((t) => createImageBitmap(t.blob)));
+  for (let i = 0; i < bitmaps.length; i++) {
+    const t = tiles[i];
+    ctx.drawImage(bitmaps[i], t.x, t.y, t.tw, t.th);
+    bitmaps[i].close();
+  }
+  statFrames++;
+  statBytes += payload.byteLength;
+  statTiles += count;
+  const now = performance.now();
+  if (now - statStamp >= 1000) {
+    const dt = (now - statStamp) / 1000;
+    const fps = Math.round(statFrames / dt);
+    const kbps = (statBytes / 1024 / dt).toFixed(0);
+    if (!statusPinned) {
+      status.textContent = `${width}×${height} · ${fps} fps · ${kbps} KB/s`;
+      status.style.display = "";
+    }
+    statFrames = 0; statBytes = 0; statTiles = 0; statStamp = now;
+  }
+}
+
+monitorSelect.addEventListener("change", async () => {
+  monitorSelect.blur();
+  try {
+    const res = await (await post("/monitor", { name: monitorSelect.value })).json();
+    if (res.width && res.height) { width = res.width; height = res.height; }
+    updateMonitors(res.monitors);
+    say(`monitor: ${monitorSelect.value} (${width}×${height})`);
+  } catch (e) {
+    say(`monitor: ${e.message}`);
+  }
+});
+
+qualitySelect.addEventListener("change", async () => {
+  qualitySelect.blur();
+  try {
+    await post("/quality", { quality: qualitySelect.value });
+    say(`quality: ${qualitySelect.value}`);
+  } catch (e) {
+    say(`quality: ${e.message}`);
+  }
+});
+
+zoomBtn.addEventListener("click", (ev) => {
+  ev.currentTarget.blur();
+  const actual = document.body.classList.toggle("actual");
+  zoomBtn.textContent = actual ? "1:1" : "Fit";
+});
+
+fsBtn.addEventListener("click", (ev) => {
+  ev.currentTarget.blur();
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  } else {
+    document.exitFullscreen?.().catch(() => {});
+  }
+});
+document.addEventListener("fullscreenchange", () => {
+  fsBtn.textContent = document.fullscreenElement ? "Exit FS" : "Fullscreen";
+});
+
+function send(event, immediate = false) {
   if (event.t === "move" && queue.length && queue[queue.length - 1].t === "move") queue[queue.length - 1] = event;
   else queue.push(event);
+  if (immediate) flushInput();
 }
-setInterval(() => {
+function flushInput() {
   if (!queue.length || hold || sending) return;
   const batch = queue; queue = []; sending = true;
   fetch("/input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(batch) })
     .catch(() => say("connection lost"))
-    .finally(() => { sending = false; });
-}, 30);
+    .finally(() => { sending = false; if (queue.length && !hold) flushInput(); });
+}
+setInterval(flushInput, 16);
+
+const activeSurface = () => (usingFallback ? fallbackImg : canvas);
 
 function position(ev) {
-  const box = img.getBoundingClientRect();
-  const w = img.naturalWidth || width, h = img.naturalHeight || height;
+  const el = activeSurface();
+  const box = el.getBoundingClientRect();
+  const w = usingFallback ? (fallbackImg.naturalWidth || width) : (canvas.width || width);
+  const h = usingFallback ? (fallbackImg.naturalHeight || height) : (canvas.height || height);
   if (!w || !h) return null;
   const scale = Math.min(box.width / w, box.height / h);
   const left = box.left + (box.width - w * scale) / 2;
@@ -73,17 +234,20 @@ function position(ev) {
 }
 const button = (ev) => (ev.button === 0 ? 1 : ev.button === 1 ? 2 : ev.button === 2 ? 3 : 0);
 
-img.addEventListener("mousemove", (ev) => { const p = position(ev); if (p) send({ t: "move", x: p.x, y: p.y }); });
-img.addEventListener("mousedown", (ev) => { ev.preventDefault(); const p = position(ev); if (p) send({ t: "move", x: p.x, y: p.y }); send({ t: "down", b: button(ev) }); });
-img.addEventListener("mouseup", (ev) => { ev.preventDefault(); send({ t: "up", b: button(ev) }); });
-img.addEventListener("contextmenu", (ev) => ev.preventDefault());
-let wheel = 0;
-img.addEventListener("wheel", (ev) => {
-  ev.preventDefault();
-  wheel += ev.deltaY;
-  const steps = Math.trunc(wheel / 60);
-  if (steps) { send({ t: "wheel", dy: steps }); wheel -= steps * 60; }
-}, { passive: false });
+for (const el of [canvas, fallbackImg]) {
+  el.addEventListener("mousemove", (ev) => { const p = position(ev); if (p) send({ t: "move", x: p.x, y: p.y }); });
+  el.addEventListener("mousedown", (ev) => { ev.preventDefault(); const p = position(ev); if (p) send({ t: "move", x: p.x, y: p.y }); send({ t: "down", b: button(ev) }, true); });
+  el.addEventListener("mouseup", (ev) => { ev.preventDefault(); send({ t: "up", b: button(ev) }, true); });
+  el.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  let wheel = 0;
+  el.addEventListener("wheel", (ev) => {
+    if (document.body.classList.contains("actual") && ev.altKey) return;
+    ev.preventDefault();
+    wheel += ev.deltaY;
+    const steps = Math.trunc(wheel / 60);
+    if (steps) { send({ t: "wheel", dy: steps }, true); wheel -= steps * 60; }
+  }, { passive: false });
+}
 
 function hostKey(key) {
   if (hostMac === viewerMac) return key;
@@ -93,7 +257,7 @@ function hostKey(key) {
 }
 const pasteKey = () => (hostMac ? "Meta" : "Control");
 
-const inOverlay = (ev) => ev.target instanceof Element && (ev.target.closest("#clip") !== null || ev.target.closest("#downloads") !== null);
+const inOverlay = (ev) => ev.target instanceof Element && (ev.target.closest("#clip") !== null || ev.target.closest("#downloads") !== null || ev.target.closest("#bar") !== null);
 const shortcut = (ev, keys) => (ev.ctrlKey || ev.metaKey) && !ev.altKey && keys.includes(ev.key.toLowerCase());
 
 window.addEventListener("keydown", (ev) => {
@@ -101,7 +265,7 @@ window.addEventListener("keydown", (ev) => {
   const paste = clipboard && !ev.repeat && shortcut(ev, ["v"]);
   if (!paste) ev.preventDefault();
   held.add(ev.key);
-  send({ t: "key", k: hostKey(ev.key), d: true, s: ev.shiftKey });
+  send({ t: "key", k: hostKey(ev.key), d: true, s: ev.shiftKey }, !paste);
   if (paste) startPaste();
   else if (clipboard && !ev.repeat && shortcut(ev, ["c", "x"])) afterCopy();
 });
@@ -109,11 +273,12 @@ window.addEventListener("keyup", (ev) => {
   if (inOverlay(ev)) return;
   ev.preventDefault();
   held.delete(ev.key);
-  send({ t: "key", k: hostKey(ev.key), d: false, s: ev.shiftKey });
+  send({ t: "key", k: hostKey(ev.key), d: false, s: ev.shiftKey }, true);
 });
 window.addEventListener("blur", () => {
   for (const key of held) send({ t: "key", k: hostKey(key), d: false, s: false });
   held.clear();
+  flushInput();
 });
 
 // Drag and drop files anywhere on the viewer window.
@@ -156,30 +321,46 @@ fileInput.addEventListener("change", () => {
   if (fileInput.files && fileInput.files.length) uploadFiles(fileInput.files, false);
 });
 
-async function uploadFiles(fileList, pressKeys) {
+function uploadFiles(fileList, pressKeys) {
   const files = Array.from(fileList);
-  if (!files.length) return;
+  if (!files.length) { hold = false; return; }
   const label = files.length === 1 ? files[0].name : `${files.length} files`;
-  say(`sending ${label}…`);
+  say(`sending ${label}…`, 30000);
   const form = new FormData();
   for (const f of files) form.append("file", f, f.name || "file");
-  try {
-    const r = await fetch("/files/upload", {
-      method: "POST",
-      headers: { "X-ROV-Upload": "1" },
-      body: form,
-    });
-    if (!r.ok) throw new Error((await r.text()).trim() || `upload failed (${r.status})`);
-    const res = await r.json();
-    const names = (res.files || []).map((f) => f.name).join(", ");
-    const note = res.clipboard ? " · ready to paste" : "";
-    say(`saved ${names} to ${res.dir}${note}`);
-    if (pressKeys && res.clipboard) sendPasteShortcut();
-  } catch (e) {
-    say(`send file: ${e.message}`);
-  } finally {
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/files/upload");
+  xhr.setRequestHeader("X-ROV-Upload", "1");
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable && ev.total > 0) {
+      const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+      say(`sending ${label} (${pct}%)…`, 30000);
+    }
+  };
+  xhr.onload = () => {
+    try {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        throw new Error((xhr.responseText || "").trim() || `upload failed (${xhr.status})`);
+      }
+      const res = JSON.parse(xhr.responseText);
+      const names = (res.files || []).map((f) => f.name).join(", ");
+      const note = res.clipboard ? " · ready to paste" : "";
+      say(`saved ${names} to ${res.dir}${note}`, 6000);
+      if (pressKeys && res.clipboard) sendPasteShortcut();
+    } catch (e) {
+      say(`send file: ${e.message}`, 6000);
+    } finally {
+      hold = false;
+      flushInput();
+    }
+  };
+  xhr.onerror = () => {
+    say("send file: connection failed", 6000);
     hold = false;
-  }
+    flushInput();
+  };
+  xhr.send(form);
 }
 
 async function post(path, body) {
@@ -193,19 +374,19 @@ function sendPasteShortcut() {
   for (const [k, d] of [[pasteKey(), true], ["v", true], ["v", false], [pasteKey(), false]]) {
     send({ t: "key", k, d, s: false });
   }
+  flushInput();
 }
 
-// Convert any browser image blob to PNG for the host clipboard.
 async function blobToPNG(blob) {
   if (blob.type === "image/png") return blob;
   const bmp = await createImageBitmap(blob);
   try {
-    const canvas = document.createElement("canvas");
-    canvas.width = bmp.width;
-    canvas.height = bmp.height;
-    canvas.getContext("2d").drawImage(bmp, 0, 0);
+    const canvas2 = document.createElement("canvas");
+    canvas2.width = bmp.width;
+    canvas2.height = bmp.height;
+    canvas2.getContext("2d").drawImage(bmp, 0, 0);
     return await new Promise((resolve, reject) => {
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("could not encode PNG"))), "image/png");
+      canvas2.toBlob((b) => (b ? resolve(b) : reject(new Error("could not encode PNG"))), "image/png");
     });
   } finally {
     bmp.close();
@@ -228,11 +409,10 @@ async function finishImagePaste(blob, pressKeys) {
     say(`paste image: ${e.message}`);
   } finally {
     hold = false;
+    flushInput();
   }
 }
 
-// A clipboard screenshot has a generic synthetic name ("image.png", "blob", "").
-// Real files copied in Finder/Explorer carry their filename and go through /files/upload.
 function isScreenshotBlob(files) {
   if (files.length !== 1) return false;
   const f = files[0];
@@ -307,6 +487,7 @@ async function finishPaste(text, pressKeys) {
     say(`paste: ${e.message}`);
   } finally {
     hold = false;
+    flushInput();
   }
 }
 

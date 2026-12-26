@@ -109,15 +109,28 @@ page:
   backend), fractional scales, rotated outputs, and Hyprland's
   permission prompts.
 - `keys.go`: browser key names to X keysyms (X11 and RFB both use them).
+- `tiles.go`: 64×64 dirty-tile JPEG delta encoder (`ROV1` binary frames).
+  Each tile is hashed directly from the BGRX capture buffer without
+  allocating; only changed tiles are copied into one reusable 64×64 RGBA
+  buffer, JPEG-encoded at the active quality (`fast`/`balanced`/`crisp`),
+  and streamed over `/delta`.
+- `monitors.go`: shared `Monitor` descriptor, `MultiMonitor` interface,
+  and pure-Go Windows virtual-desktop coordinate mapping (`0..65535`
+  across negative-origin multi-monitor layouts).
+- `files.go`, `dib.go`: non-destructive upload staging into `Downloads`,
+  filename sanitization, `text/uri-list` / `x-special/gnome-copied-files` /
+  `CF_HDROP` codecs, pure-Go PNG↔`CF_DIB` conversion, and per-session
+  download tokens.
 - `server.go`: HTTP. `/?k=KEY` sets the session cookie; `/`,
-  `/viewer.js` and `/viewer.css` are the page; `/stream` is multipart
-  JPEG; `/input` takes a JSON batch of events; `/clipboard/set` and
-  `/clipboard/get` take and give clipboard text as JSON POSTs; `/info`
-  gives the screen size and whether the clipboard works. A capture loop
-  runs only while someone watches and publishes a frame only when the
-  picture changed (CRC-32 of the pixels), at most 8 per second; after four
-  reads without a change it reads twice a second, until the picture
-  changes or input comes.
+  `/viewer.js` and `/viewer.css` are the page; `/delta` streams
+  length-prefixed `ROV1` tile frames (with `/stream` multipart JPEG kept
+  as fallback); `/monitors`, `/monitor` and `/quality` switch monitors
+  and stream quality live; `/input` takes a JSON batch of events;
+  `/clipboard/set`, `/clipboard/get`, `/clipboard/image`,
+  `/clipboard/image/get`, `/files/upload` and `/files/download` carry
+  clipboard text, PNG images and files; `/info` reports screen size,
+  monitors and capabilities. A capture loop runs only while someone
+  watches, up to 30 fps while the screen changes and 2 fps when still.
 - `main.go`: `serve`, listening on a private socket or loopback only;
   `install` and `uninstall` for what a platform needs once; `host_x11.go`
   opens the X11 or the Wayland host, `host_windows.go` the Windows one, `host_darwin.go`

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"hash/crc32"
@@ -57,14 +58,13 @@ func (x *X11) Size() (int, int) { return x.Width, x.Height }
 
 const (
 	cookieName = "rov"
-	// minFrameGap caps the frame rate; capture and JPEG encoding of a
-	// large screen take most of it anyway.
-	minFrameGap = 125 * time.Millisecond
+	// minFrameGap caps the active frame rate (~30 fps for delta tiles).
+	minFrameGap = 33 * time.Millisecond
 	// After idleAfter captures in a row showed nothing new, the screen is
 	// read twice a second until it changes or input comes.
 	idleFrameGap = 500 * time.Millisecond
-	idleAfter    = 4
-	jpegQuality  = 70
+	idleAfter    = 12
+	jpegQuality  = qualityBalanced
 	maxEvents    = 400
 )
 
@@ -76,12 +76,19 @@ type Server struct {
 	receiveDir string // override in tests; empty uses defaultReceiveDir()
 	downloads  *fileRegistry
 
-	mu      sync.Mutex
-	cond    *sync.Cond
-	frame   []byte
-	version uint64
-	viewers int
-	lastErr string
+	mu           sync.Mutex
+	cond         *sync.Cond
+	frame        []byte // latest full MJPEG frame (/stream)
+	version      uint64
+	deltaFrame   []byte // latest ROV1 dirty-tile frame (/delta)
+	deltaVersion uint64
+	deltaIsKey   bool
+	needKeyframe bool
+	quality      int
+	viewers      int // total active viewers (MJPEG + delta)
+	mjpegViewers int
+	deltaViewers int
+	lastErr      string
 }
 
 func NewServer(key string, screen Screen, clip Clipboard) *Server {
@@ -91,6 +98,7 @@ func NewServer(key string, screen Screen, clip Clipboard) *Server {
 		clip:      clip,
 		poke:      make(chan struct{}, 1),
 		downloads: newFileRegistry(maxDownloadTokens),
+		quality:   jpegQuality,
 	}
 	s.cond = sync.NewCond(&s.mu)
 	go s.captureLoop()
@@ -104,31 +112,76 @@ func (s *Server) uploadDir() string {
 	return defaultReceiveDir()
 }
 
-// captureLoop grabs the screen while someone watches, and publishes a new
-// JPEG only when the picture changed. A still screen is read twice a
-// second; a change or input brings it back to the full rate.
+func (s *Server) requestKeyframe() {
+	s.mu.Lock()
+	s.needKeyframe = true
+	s.mu.Unlock()
+	select {
+	case s.poke <- struct{}{}:
+	default:
+	}
+	s.cond.Broadcast()
+}
+
+// captureLoop grabs the screen while someone watches. Delta viewers receive
+// 64x64 dirty-tile ROV1 frames (zero allocs when unchanged); MJPEG /stream
+// viewers receive full JPEGs only when at least one /stream client is active.
 func (s *Server) captureLoop() {
 	var lastSum uint32
+	hasSum := false
 	unchanged := 0
+	enc := NewTileEncoder(jpegQuality)
 	for {
 		s.mu.Lock()
 		for s.viewers == 0 {
 			s.cond.Wait()
 		}
+		wantDelta := s.deltaViewers > 0
+		wantMJPEG := s.mjpegViewers > 0
+		needKey := s.needKeyframe
+		quality := s.quality
+		if needKey {
+			s.needKeyframe = false
+		}
 		s.mu.Unlock()
+
+		if needKey {
+			enc.Reset()
+		}
+		enc.SetQuality(quality)
+
 		started := time.Now()
 		pixels, err := s.screen.Capture()
+		changed := false
 		if err == nil {
-			if sum := crc32.ChecksumIEEE(pixels); sum != lastSum || s.current() == nil {
-				lastSum, unchanged = sum, 0
-				w, h := s.screen.Size()
-				var encoded []byte
-				if encoded, err = encodeJPEG(pixels, w, h); err == nil {
-					s.publish(encoded, "")
+			w, h := s.screen.Size()
+			if wantDelta {
+				df, dirty, _, derr := enc.Encode(pixels, w, h)
+				if derr != nil {
+					err = derr
+				} else if dirty > 0 && len(df) > 0 {
+					changed = true
+					isKey := len(df) > 4 && df[4]&tileFlagKeyframe != 0
+					s.publishDelta(df, isKey)
 				}
-			} else {
-				unchanged++
 			}
+			if err == nil && (wantMJPEG || !wantDelta) {
+				if sum := crc32.ChecksumIEEE(pixels); !hasSum || sum != lastSum || (wantMJPEG && s.current() == nil) || needKey {
+					lastSum, hasSum = sum, true
+					changed = true
+					if wantMJPEG {
+						var encoded []byte
+						if encoded, err = encodeJPEG(pixels, w, h, quality); err == nil {
+							s.publish(encoded, "")
+						}
+					}
+				}
+			}
+		}
+		if changed {
+			unchanged = 0
+		} else if err == nil {
+			unchanged++
 		}
 		if err != nil {
 			s.publish(nil, err.Error())
@@ -165,15 +218,25 @@ func (s *Server) publish(frame []byte, errText string) {
 	s.cond.Broadcast()
 }
 
+func (s *Server) publishDelta(frame []byte, isKey bool) {
+	s.mu.Lock()
+	s.deltaFrame = frame
+	s.deltaVersion++
+	s.deltaIsKey = isKey
+	s.lastErr = ""
+	s.mu.Unlock()
+	s.cond.Broadcast()
+}
+
 // encodeJPEG turns BGRX pixels into a JPEG.
-func encodeJPEG(bgrx []byte, w, h int) ([]byte, error) {
+func encodeJPEG(bgrx []byte, w, h, quality int) ([]byte, error) {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	pix := img.Pix
 	for i := 0; i+3 < len(bgrx) && i+3 < len(pix); i += 4 {
 		pix[i], pix[i+1], pix[i+2], pix[i+3] = bgrx[i+2], bgrx[i+1], bgrx[i], 0xff
 	}
 	var out bytes.Buffer
-	err := jpeg.Encode(&out, img, &jpeg.Options{Quality: jpegQuality})
+	err := jpeg.Encode(&out, img, &jpeg.Options{Quality: normalizeQuality(quality)})
 	return out.Bytes(), err
 }
 
@@ -207,6 +270,13 @@ func sameOrigin(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+func (s *Server) monitorsList() []Monitor {
+	if mm, ok := s.screen.(MultiMonitor); ok {
+		return mm.Monitors()
+	}
+	return nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -246,9 +316,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		width, height := s.screen.Size()
 		s.mu.Lock()
 		errText := s.lastErr
+		q := qualityName(s.quality)
 		s.mu.Unlock()
 		_, hasImage := s.clip.(ImageClipboard)
 		_, hasFiles := s.clip.(FileClipboard)
+		monitors := s.monitorsList()
 		h.Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"width":          width,
@@ -258,10 +330,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"clipboardImage": hasImage,
 			"clipboardFiles": hasFiles,
 			"files":          true,
+			"delta":          true,
+			"quality":        q,
+			"monitors":       monitors,
 			"os":             runtime.GOOS,
 		})
+	case r.URL.Path == "/delta" && r.Method == http.MethodGet:
+		s.streamDelta(w, r)
 	case r.URL.Path == "/stream" && r.Method == http.MethodGet:
 		s.stream(w, r)
+	case r.URL.Path == "/monitors" && r.Method == http.MethodGet:
+		h.Set("Content-Type", "application/json")
+		monitors := s.monitorsList()
+		if monitors == nil {
+			monitors = []Monitor{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"monitors": monitors})
+	case r.URL.Path == "/monitor" && r.Method == http.MethodPost:
+		s.selectMonitor(w, r)
+	case r.URL.Path == "/quality" && r.Method == http.MethodPost:
+		s.setQuality(w, r)
 	case r.URL.Path == "/input" && r.Method == http.MethodPost:
 		s.input(w, r)
 	case r.URL.Path == "/clipboard/set" && r.Method == http.MethodPost:
@@ -281,6 +369,91 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// streamDelta sends length-prefixed ROV1 dirty-tile frames ([uint32 BE len][payload]).
+// Every new client (and any slow client that misses a delta) receives a full
+// keyframe first so the canvas stays exact without per-client queues.
+func (s *Server) streamDelta(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	s.mu.Lock()
+	s.viewers++
+	s.deltaViewers++
+	s.needKeyframe = true
+	seen := s.deltaVersion
+	s.mu.Unlock()
+	select {
+	case s.poke <- struct{}{}:
+	default:
+	}
+	s.cond.Broadcast()
+	defer func() {
+		s.mu.Lock()
+		s.viewers--
+		s.deltaViewers--
+		s.mu.Unlock()
+	}()
+	done := r.Context().Done()
+	go func() { <-done; s.cond.Broadcast() }()
+
+	needKey := true
+	var lenHdr [4]byte
+	for {
+		s.mu.Lock()
+		for s.deltaVersion == seen && r.Context().Err() == nil {
+			s.cond.Wait()
+		}
+		if r.Context().Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		frame := s.deltaFrame
+		ver := s.deltaVersion
+		isKey := s.deltaIsKey
+		if needKey && !isKey {
+			// Wait for the requested keyframe; poke again in case another client cleared it.
+			seen = ver
+			s.needKeyframe = true
+			s.mu.Unlock()
+			select {
+			case s.poke <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		if !needKey && ver > seen+1 && !isKey {
+			// Missed one or more intermediate deltas: request a clean keyframe.
+			seen = ver
+			needKey = true
+			s.needKeyframe = true
+			s.mu.Unlock()
+			select {
+			case s.poke <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		s.mu.Unlock()
+		seen = ver
+		if len(frame) == 0 {
+			continue
+		}
+		needKey = false
+		binary.BigEndian.PutUint32(lenHdr[:], uint32(len(frame)))
+		if _, err := w.Write(lenHdr[:]); err != nil {
+			return
+		}
+		if _, err := w.Write(frame); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
+}
+
 // stream sends frames as multipart JPEG, which an <img> shows directly.
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
@@ -291,11 +464,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=rovframe")
 	s.mu.Lock()
 	s.viewers++
+	s.mjpegViewers++
+	s.needKeyframe = true
 	s.mu.Unlock()
+	select {
+	case s.poke <- struct{}{}:
+	default:
+	}
 	s.cond.Broadcast()
 	defer func() {
 		s.mu.Lock()
 		s.viewers--
+		s.mjpegViewers--
 		s.mu.Unlock()
 	}()
 	done := r.Context().Done()
@@ -324,6 +504,64 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "\r\n")
 		flusher.Flush()
 	}
+}
+
+func (s *Server) selectMonitor(w http.ResponseWriter, r *http.Request) {
+	mm, ok := s.screen.(MultiMonitor)
+	if !ok {
+		http.Error(w, "this host does not support switching monitors", http.StatusNotImplemented)
+		return
+	}
+	if !jsonOnly(w, r) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+		http.Error(w, `send {"name": "..."}`, http.StatusBadRequest)
+		return
+	}
+	if err := mm.SelectMonitor(body.Name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.requestKeyframe()
+	width, height := s.screen.Size()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"width":    width,
+		"height":   height,
+		"monitors": mm.Monitors(),
+	})
+}
+
+func (s *Server) setQuality(w http.ResponseWriter, r *http.Request) {
+	if !jsonOnly(w, r) {
+		return
+	}
+	var body struct {
+		Quality string `json:"quality"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body); err != nil {
+		http.Error(w, `send {"quality": "fast"|"balanced"|"crisp"}`, http.StatusBadRequest)
+		return
+	}
+	q, ok := parseQuality(body.Quality)
+	if !ok {
+		http.Error(w, `quality must be "fast", "balanced" or "crisp"`, http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.quality = q
+	s.needKeyframe = true
+	s.mu.Unlock()
+	select {
+	case s.poke <- struct{}{}:
+	default:
+	}
+	s.cond.Broadcast()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type inputEvent struct {
