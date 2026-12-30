@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"image/jpeg"
 	"io"
 	"net/http"
@@ -324,5 +325,83 @@ func TestStreamCancellationExitsCleanly(t *testing.T) {
 	s.mu.Unlock()
 	if viewers != 0 || mjpeg != 0 || delta != 0 {
 		t.Fatalf("leaked viewer counts: viewers=%d mjpeg=%d delta=%d", viewers, mjpeg, delta)
+	}
+}
+
+type flakyCaptureScreen struct {
+	*dynamicScreen
+	mu    sync.Mutex
+	fails int
+	calls int
+}
+
+func (f *flakyCaptureScreen) Capture() ([]byte, error) {
+	f.mu.Lock()
+	f.calls++
+	if f.fails > 0 {
+		f.fails--
+		f.mu.Unlock()
+		return nil, errors.New("transient capture failure")
+	}
+	f.mu.Unlock()
+	return f.dynamicScreen.Capture()
+}
+
+func TestMJPEGReconnectRetriesKeyframeAfterCaptureError(t *testing.T) {
+	scr := &flakyCaptureScreen{dynamicScreen: newDynamicScreen()}
+	s := NewServer("secret", scr, nil)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	// 1. Prime cached frame on the unchanged screen.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	req1, _ := http.NewRequestWithContext(ctx1, "GET", ts.URL+"/stream", nil)
+	req1.Header.Set("Cookie", cookieName+"=secret")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, h1 := readFirstMJPEGFrame(t, resp1.Body)
+	resp1.Body.Close()
+	cancel1()
+	if w1 != 128 || h1 != 64 {
+		t.Fatalf("first MJPEG frame: %dx%d, want 128x64", w1, h1)
+	}
+	// Wait until captureLoop sees zero viewers so the reconnect triggers a fresh capture.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		v := s.viewers
+		s.mu.Unlock()
+		if v == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2. Make the first capture after reconnect fail; the screen never changes.
+	scr.mu.Lock()
+	scr.fails = 1
+	scr.mu.Unlock()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(ctx2, "GET", ts.URL+"/stream", nil)
+	req2.Header.Set("Cookie", cookieName+"=secret")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+
+	w2, h2 := readFirstMJPEGFrame(t, resp2.Body)
+	if w2 != 128 || h2 != 64 {
+		t.Fatalf("reconnected MJPEG frame after transient error: %dx%d, want 128x64", w2, h2)
+	}
+	scr.mu.Lock()
+	left := scr.fails
+	scr.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("expected transient capture error to be exercised, fails left=%d", left)
 	}
 }

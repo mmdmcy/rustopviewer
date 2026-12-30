@@ -17,6 +17,7 @@ let known = null, knownFilesKey = "", knownImageSig = "", clipImgURL = "";
 let hostMac = false, usingFallback = false;
 let statFrames = 0, statBytes = 0, statTiles = 0, statStamp = performance.now(), statusPinned = false;
 const held = new Set();
+const remoteHeld = new Set();
 const suppressedPasteKeys = new Set();
 const viewerMac = /Mac|iPhone|iPad/.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
 
@@ -256,6 +257,12 @@ function send(event, immediate = false) {
 function flushInput() {
   if (!queue.length || hold || sending) return;
   const batch = queue; queue = []; sending = true;
+  for (const ev of batch) {
+    if (ev.t === "key") {
+      if (ev.d) remoteHeld.add(ev.k);
+      else remoteHeld.delete(ev.k);
+    }
+  }
   fetch("/input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(batch) })
     .catch(() => say("connection lost"))
     .finally(() => { sending = false; if (queue.length && !hold) flushInput(); });
@@ -428,9 +435,13 @@ async function post(path, body) {
 async function remoteClipboard() { return (await post("/clipboard/get", {})).json(); }
 
 function sendPasteShortcut() {
-  for (const [k, d] of [[pasteKey(), true], ["v", true], ["v", false], [pasteKey(), false]]) {
-    send({ t: "key", k, d, s: false });
-  }
+  const mod = pasteKey();
+  // Prepend ahead of input queued while hold=true, and keep mod held if
+  // the remote already has it down so follow-up shortcuts (e.g. Ctrl+S) work.
+  const events = remoteHeld.has(mod)
+    ? [["v", true], ["v", false]]
+    : [[mod, true], ["v", true], ["v", false], [mod, false]];
+  queue.unshift(...events.map(([k, d]) => ({ t: "key", k, d, s: false })));
   flushInput();
 }
 

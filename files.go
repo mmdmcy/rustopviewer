@@ -61,15 +61,13 @@ type fileItem struct {
 	Size int64  `json:"size"`
 }
 
-// pngBytesPerPixel returns the decoded bytes per pixel for a PNG color model.
+// pngBytesPerPixel returns the worst-case decoded bytes per pixel for a PNG
+// color model. DecodeConfig stops before tRNS on non-paletted PNGs, so
+// grayscale models must budget for transparent NRGBA/NRGBA64 promotion.
 func pngBytesPerPixel(m color.Model) int64 {
 	switch m {
-	case color.NRGBA64Model, color.RGBA64Model:
+	case color.NRGBA64Model, color.RGBA64Model, color.Gray16Model:
 		return 8
-	case color.Gray16Model:
-		return 2
-	case color.GrayModel:
-		return 1
 	default:
 		if _, ok := m.(color.Palette); ok {
 			return 1
@@ -160,8 +158,11 @@ func defaultReceiveDir() string {
 	return os.TempDir()
 }
 
-// copyExclusive creates destPath atomically with O_CREATE|O_EXCL and copies
-// srcPath into it, removing destPath if the copy or close fails.
+// copyExclusive creates destPath with O_CREATE|O_EXCL and copies srcPath into
+// it, removing destPath if opening, copying, or closing fails. This is the
+// portable stdlib fallback for filesystems without hard links (e.g. FAT/exFAT);
+// a hard crash mid-copy can still leave a partial file because Go's stdlib
+// offers no cross-platform non-replacing atomic rename (RENAME_NOREPLACE).
 func copyExclusive(srcPath, destPath string) error {
 	dst, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -465,6 +466,10 @@ func (r *fileRegistry) Register(paths []string) []fileItem {
 		}
 		info, err := os.Stat(clean)
 		if err != nil || !info.Mode().IsRegular() || info.Size() > maxUploadFile {
+			continue
+		}
+		// Force eager file-ID capture on Windows (os.Stat populates it lazily).
+		if !os.SameFile(info, info) {
 			continue
 		}
 		seen[clean] = struct{}{}

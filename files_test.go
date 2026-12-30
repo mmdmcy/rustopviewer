@@ -229,6 +229,15 @@ func TestSaveUploadedFileFallbackExclusive(t *testing.T) {
 	if b, _ := os.ReadFile(dst); string(b) != "old" {
 		t.Fatalf("existing file overwritten: %q", b)
 	}
+
+	// copyExclusive removes destPath when opening/copying srcPath fails.
+	missingDst := filepath.Join(dir, "should-not-exist.txt")
+	if err := copyExclusive(filepath.Join(dir, "missing-src.txt"), missingDst); err == nil {
+		t.Fatal("copyExclusive with missing src unexpectedly succeeded")
+	}
+	if _, err := os.Stat(missingDst); !os.IsNotExist(err) {
+		t.Fatalf("copyExclusive left destination behind after error: %v", err)
+	}
 }
 
 func TestValidatePNGEnforcesPixelAndByteBudget(t *testing.T) {
@@ -248,6 +257,15 @@ func TestValidatePNGEnforcesPixelAndByteBudget(t *testing.T) {
 	}
 	if _, err := pngToDIB(tooManyBytes); !errors.Is(err, errImageInvalid) {
 		t.Fatalf("pngToDIB 16-bit byte budget: got %v, want errImageInvalid", err)
+	}
+
+	// 6000x6000 16-bit grayscale (colorType 0): tRNS promotes to NRGBA64 (8 B/px -> 288 MB > 256 MB cap).
+	gray16Budget := makeIHDROnlyPNG(6000, 6000, 16, 0)
+	if err := validatePNG(gray16Budget); !errors.Is(err, errImageInvalid) {
+		t.Fatalf("validatePNG 16-bit gray byte budget: got %v, want errImageInvalid", err)
+	}
+	if _, err := pngToDIB(gray16Budget); !errors.Is(err, errImageInvalid) {
+		t.Fatalf("pngToDIB 16-bit gray byte budget: got %v, want errImageInvalid", err)
 	}
 }
 

@@ -168,13 +168,16 @@ func (s *Server) captureLoop() {
 			}
 			if err == nil && (wantMJPEG || !wantDelta) {
 				if sum := crc32.ChecksumIEEE(pixels); !hasSum || sum != lastSum || (wantMJPEG && s.current() == nil) || needKey {
-					lastSum, hasSum = sum, true
-					changed = true
 					if wantMJPEG {
 						var encoded []byte
 						if encoded, err = encodeJPEG(pixels, w, h, quality); err == nil {
+							lastSum, hasSum = sum, true
+							changed = true
 							s.publish(encoded, "")
 						}
+					} else {
+						lastSum, hasSum = sum, true
+						changed = true
 					}
 				}
 			}
@@ -185,6 +188,11 @@ func (s *Server) captureLoop() {
 			unchanged++
 		}
 		if err != nil {
+			if needKey {
+				s.mu.Lock()
+				s.needKeyframe = true
+				s.mu.Unlock()
+			}
 			s.publish(nil, err.Error())
 			time.Sleep(time.Second)
 		}
