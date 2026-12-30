@@ -17,6 +17,7 @@ let known = null, knownFilesKey = "", knownImageSig = "", clipImgURL = "";
 let hostMac = false, usingFallback = false;
 let statFrames = 0, statBytes = 0, statTiles = 0, statStamp = performance.now(), statusPinned = false;
 const held = new Set();
+const suppressedPasteKeys = new Set();
 const viewerMac = /Mac|iPhone|iPad/.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
 
 function say(text, holdMs = 5000) {
@@ -83,71 +84,112 @@ function enableFallback() {
 async function runDeltaLoop() {
   let retryMs = 500;
   for (;;) {
+    let reader = null;
     try {
       const r = await fetch("/delta");
       if (!r.ok || !r.body) throw new Error(`stream ${r.status}`);
-      retryMs = 500;
-      const reader = r.body.getReader();
-      let buf = new Uint8Array(0);
+      reader = r.body.getReader();
+      let pending = new Uint8Array(0);
+      let pendingOff = 0;
+      const readExact = async (n) => {
+        const out = new Uint8Array(n);
+        let filled = 0;
+        while (filled < n) {
+          if (pendingOff >= pending.byteLength) {
+            const { value, done } = await reader.read();
+            if (done) throw new Error(filled === 0 ? "stream closed" : "truncated frame");
+            if (!value || !value.byteLength) continue;
+            pending = value;
+            pendingOff = 0;
+          }
+          const take = Math.min(n - filled, pending.byteLength - pendingOff);
+          out.set(pending.subarray(pendingOff, pendingOff + take), filled);
+          pendingOff += take;
+          filled += take;
+        }
+        return out;
+      };
+      let needKey = true;
       for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (!value || !value.byteLength) continue;
-        const merged = new Uint8Array(buf.byteLength + value.byteLength);
-        merged.set(buf, 0);
-        merged.set(value, buf.byteLength);
-        buf = merged;
-        while (buf.byteLength >= 4) {
-          const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          const frameLen = view.getUint32(0, false);
-          if (frameLen === 0 || frameLen > 64 << 20) throw new Error("bad frame length");
-          if (buf.byteLength < 4 + frameLen) break;
-          const payload = buf.subarray(4, 4 + frameLen);
-          buf = buf.subarray(4 + frameLen);
-          await paintDeltaFrame(payload);
+        const lenHdr = await readExact(4);
+        const frameLen = new DataView(lenHdr.buffer, lenHdr.byteOffset, 4).getUint32(0, false);
+        if (frameLen === 0 || frameLen > 64 << 20) throw new Error("bad frame length");
+        const payload = await readExact(frameLen);
+        const isKey = await paintDeltaFrame(payload, needKey);
+        if (isKey) {
+          needKey = false;
+          retryMs = 500;
         }
       }
     } catch (e) {
       say(`stream reconnecting… (${e.message})`, 3000);
       await new Promise((res) => setTimeout(res, retryMs));
       retryMs = Math.min(retryMs * 2, 4000);
+    } finally {
+      if (reader) {
+        await reader.cancel().catch(() => {});
+        try { reader.releaseLock(); } catch {}
+      }
     }
   }
 }
 
-async function paintDeltaFrame(payload) {
-  if (payload.byteLength < 12) return;
+async function paintDeltaFrame(payload, expectKeyframe) {
+  if (payload.byteLength < 12) throw new Error("short delta frame");
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  if (payload[0] !== 0x52 || payload[1] !== 0x4f || payload[2] !== 0x56 || payload[3] !== 0x31) return;
+  if (payload[0] !== 0x52 || payload[1] !== 0x4f || payload[2] !== 0x56 || payload[3] !== 0x31) {
+    throw new Error("bad delta magic");
+  }
+  const isKey = (payload[4] & 0x01) !== 0;
+  if (payload[5] !== 0) throw new Error("bad delta header");
   const fw = view.getUint16(6, false);
   const fh = view.getUint16(8, false);
   const count = view.getUint16(10, false);
-  if (fw > 0 && fh > 0 && (canvas.width !== fw || canvas.height !== fh)) {
-    canvas.width = fw;
-    canvas.height = fh;
-    width = fw;
-    height = fh;
-  }
+  if (fw <= 0 || fh <= 0 || fw > 16384 || fh > 16384) throw new Error("bad frame dimensions");
+  if (expectKeyframe && !isKey) throw new Error("expected keyframe");
+  if (count > Math.floor((payload.byteLength - 12) / 12)) throw new Error("bad tile count");
+
   const tiles = [];
   let off = 12;
   for (let i = 0; i < count; i++) {
-    if (off + 12 > payload.byteLength) return;
+    if (off + 12 > payload.byteLength) throw new Error("truncated tile header");
     const x = view.getUint16(off, false);
     const y = view.getUint16(off + 2, false);
     const tw = view.getUint16(off + 4, false);
     const th = view.getUint16(off + 6, false);
     const jlen = view.getUint32(off + 8, false);
     off += 12;
-    if (off + jlen > payload.byteLength) return;
+    if (tw <= 0 || th <= 0 || x + tw > fw || y + th > fh) throw new Error("bad tile bounds");
+    if (jlen === 0 || jlen > payload.byteLength - off) throw new Error("truncated tile payload");
     const blob = new Blob([payload.subarray(off, off + jlen)], { type: "image/jpeg" });
     tiles.push({ x, y, tw, th, blob });
     off += jlen;
   }
-  const bitmaps = await Promise.all(tiles.map((t) => createImageBitmap(t.blob)));
-  for (let i = 0; i < bitmaps.length; i++) {
-    const t = tiles[i];
-    ctx.drawImage(bitmaps[i], t.x, t.y, t.tw, t.th);
-    bitmaps[i].close();
+  if (off !== payload.byteLength) throw new Error("trailing delta frame data");
+
+  const bitmaps = new Array(tiles.length);
+  try {
+    const results = await Promise.allSettled(tiles.map((t) => createImageBitmap(t.blob)));
+    let firstErr = null;
+    for (let i = 0; i < results.length; i++) {
+      if (results[i].status === "fulfilled") bitmaps[i] = results[i].value;
+      else if (!firstErr) firstErr = results[i].reason;
+    }
+    if (firstErr) throw firstErr;
+    if (canvas.width !== fw || canvas.height !== fh) {
+      canvas.width = fw;
+      canvas.height = fh;
+      width = fw;
+      height = fh;
+    }
+    for (let i = 0; i < bitmaps.length; i++) {
+      const t = tiles[i];
+      ctx.drawImage(bitmaps[i], t.x, t.y, t.tw, t.th);
+    }
+  } finally {
+    for (const bmp of bitmaps) {
+      if (bmp) bmp.close();
+    }
   }
   statFrames++;
   statBytes += payload.byteLength;
@@ -163,6 +205,7 @@ async function paintDeltaFrame(payload) {
     }
     statFrames = 0; statBytes = 0; statTiles = 0; statStamp = now;
   }
+  return isKey;
 }
 
 monitorSelect.addEventListener("change", async () => {
@@ -262,22 +305,36 @@ const shortcut = (ev, keys) => (ev.ctrlKey || ev.metaKey) && !ev.altKey && keys.
 
 window.addEventListener("keydown", (ev) => {
   if (inOverlay(ev)) return;
+  const keyId = ev.code || ev.key.toLowerCase();
+  if (ev.repeat && suppressedPasteKeys.has(keyId)) {
+    ev.preventDefault();
+    return;
+  }
   const paste = clipboard && !ev.repeat && shortcut(ev, ["v"]);
-  if (!paste) ev.preventDefault();
+  if (paste) {
+    // Let the browser fire the paste event, but suppress the remote keystroke
+    // until clipboard installation succeeds so a failure never pastes stale data.
+    suppressedPasteKeys.add(keyId);
+    startPaste();
+    return;
+  }
+  ev.preventDefault();
   held.add(ev.key);
-  send({ t: "key", k: hostKey(ev.key), d: true, s: ev.shiftKey }, !paste);
-  if (paste) startPaste();
-  else if (clipboard && !ev.repeat && shortcut(ev, ["c", "x"])) afterCopy();
+  send({ t: "key", k: hostKey(ev.key), d: true, s: ev.shiftKey }, true);
+  if (clipboard && !ev.repeat && shortcut(ev, ["c", "x"])) afterCopy();
 });
 window.addEventListener("keyup", (ev) => {
   if (inOverlay(ev)) return;
   ev.preventDefault();
+  const keyId = ev.code || ev.key.toLowerCase();
+  if (suppressedPasteKeys.delete(keyId)) return;
   held.delete(ev.key);
   send({ t: "key", k: hostKey(ev.key), d: false, s: ev.shiftKey }, true);
 });
 window.addEventListener("blur", () => {
   for (const key of held) send({ t: "key", k: hostKey(key), d: false, s: false });
   held.clear();
+  suppressedPasteKeys.clear();
   flushInput();
 });
 
@@ -323,7 +380,7 @@ fileInput.addEventListener("change", () => {
 
 function uploadFiles(fileList, pressKeys) {
   const files = Array.from(fileList);
-  if (!files.length) { hold = false; return; }
+  if (!files.length) { hold = false; flushInput(); return; }
   const label = files.length === 1 ? files[0].name : `${files.length} files`;
   say(`sending ${label}…`, 30000);
   const form = new FormData();
@@ -421,15 +478,21 @@ function isScreenshotBlob(files) {
   return name === "" || name === "image.png" || name === "image.jpeg" || name === "image.jpg" || name === "blob";
 }
 
-let pasteWait;
+let pasteWait = 0;
+let pasteSeq = 0;
 function startPaste() {
   hold = true;
+  const seq = ++pasteSeq;
+  clearTimeout(pasteWait);
   pasteWait = setTimeout(() => {
     readClipboard().then((item) => {
-      if (item.image && clipboardImage) finishImagePaste(item.image, false);
-      else finishPaste(item.text || "", false);
+      if (seq !== pasteSeq) return;
+      if (item.image && clipboardImage) finishImagePaste(item.image, true);
+      else finishPaste(item.text || "", true);
     }, () => {
+      if (seq !== pasteSeq) return;
       hold = false;
+      flushInput();
       say("the browser did not let this page read its clipboard: use Paste here");
     });
   }, 300);
@@ -438,20 +501,20 @@ function startPaste() {
 document.addEventListener("paste", (ev) => {
   if (inOverlay(ev) || !clipboard) return;
   ev.preventDefault();
-  const keysQueued = hold;
+  pasteSeq++;
   clearTimeout(pasteWait);
   hold = true;
   const dt = ev.clipboardData;
   const files = dt && dt.files ? Array.from(dt.files) : [];
   if (files.length > 0) {
     if (clipboardImage && isScreenshotBlob(files)) {
-      finishImagePaste(files[0], !keysQueued);
+      finishImagePaste(files[0], true);
       return;
     }
-    uploadFiles(files, !keysQueued);
+    uploadFiles(files, true);
     return;
   }
-  finishPaste(dt ? dt.getData("text/plain") : "", !keysQueued);
+  finishPaste(dt ? dt.getData("text/plain") : "", true);
 });
 
 async function readClipboard() {
