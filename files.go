@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image/color"
 	"image/png"
 	"io"
 	"net/url"
@@ -60,7 +61,25 @@ type fileItem struct {
 	Size int64  `json:"size"`
 }
 
-// validatePNG checks that data is a non-empty PNG within size and dimension limits.
+// pngBytesPerPixel returns the decoded bytes per pixel for a PNG color model.
+func pngBytesPerPixel(m color.Model) int64 {
+	switch m {
+	case color.NRGBA64Model, color.RGBA64Model:
+		return 8
+	case color.Gray16Model:
+		return 2
+	case color.GrayModel:
+		return 1
+	default:
+		if _, ok := m.(color.Palette); ok {
+			return 1
+		}
+		return 4
+	}
+}
+
+// validatePNG checks that data is a non-empty PNG within size, dimension,
+// pixel count, and decoded byte budget limits.
 func validatePNG(data []byte) error {
 	if len(data) == 0 {
 		return errImageInvalid
@@ -73,6 +92,10 @@ func validatePNG(data []byte) error {
 		return errImageInvalid
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageDimension || cfg.Height > maxImageDimension {
+		return errImageInvalid
+	}
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels > maxDIBPixels || pixels*pngBytesPerPixel(cfg.ColorModel) > maxDIBPixels*4 {
 		return errImageInvalid
 	}
 	return nil
@@ -137,9 +160,44 @@ func defaultReceiveDir() string {
 	return os.TempDir()
 }
 
+// copyExclusive creates destPath atomically with O_CREATE|O_EXCL and copies
+// srcPath into it, removing destPath if the copy or close fails.
+func copyExclusive(srcPath, destPath string) error {
+	dst, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		dst.Close()
+		os.Remove(destPath)
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	srcErr := src.Close()
+	dstErr := dst.Close()
+	if copyErr != nil {
+		os.Remove(destPath)
+		return copyErr
+	}
+	if dstErr != nil {
+		os.Remove(destPath)
+		return dstErr
+	}
+	if srcErr != nil {
+		os.Remove(destPath)
+		return srcErr
+	}
+	return nil
+}
+
 // saveUploadedFile streams r into dir under a sanitized, collision-free name
 // without overwriting existing files.
 func saveUploadedFile(dir, rawName string, r io.Reader, limit int64) (savedPath, finalName string, n int64, err error) {
+	return saveUploadedFileWith(dir, rawName, r, limit, os.Link)
+}
+
+func saveUploadedFileWith(dir, rawName string, r io.Reader, limit int64, linkFn func(string, string) error) (savedPath, finalName string, n int64, err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", 0, err
 	}
@@ -149,12 +207,7 @@ func saveUploadedFile(dir, rawName string, r io.Reader, limit int64) (savedPath,
 		return "", "", 0, err
 	}
 	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			os.Remove(tmpPath)
-		}
-	}()
+	defer os.Remove(tmpPath)
 	written, err := io.Copy(tmp, io.LimitReader(r, limit+1))
 	if err != nil {
 		tmp.Close()
@@ -179,7 +232,7 @@ func saveUploadedFile(dir, rawName string, r io.Reader, limit int64) (savedPath,
 			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
 		}
 		dest := filepath.Join(dir, candidate)
-		linkErr := os.Link(tmpPath, dest)
+		linkErr := linkFn(tmpPath, dest)
 		if linkErr == nil {
 			// os.Remove(tmpPath) runs in defer; dest keeps the link.
 			return dest, candidate, written, nil
@@ -188,15 +241,12 @@ func saveUploadedFile(dir, rawName string, r io.Reader, limit int64) (savedPath,
 			continue
 		}
 		// Fallback for filesystems without hard links (e.g. FAT/exFAT).
-		if _, statErr := os.Stat(dest); statErr == nil {
-			continue
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return "", "", 0, statErr
-		}
-		if err := os.Rename(tmpPath, dest); err != nil {
+		if err := copyExclusive(tmpPath, dest); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
 			return "", "", 0, err
 		}
-		cleanup = false
 		return dest, candidate, written, nil
 	}
 	return "", "", 0, fmt.Errorf("too many files named %q in %s", name, dir)
@@ -362,12 +412,19 @@ func decodeDropFiles(data []byte) []string {
 	return out
 }
 
+// registeredFile records a registered download path together with the
+// FileInfo observed at registration time so replacements are rejected.
+type registeredFile struct {
+	path string
+	info os.FileInfo
+}
+
 // fileRegistry maps opaque per-session download tokens to host file paths
 // that the clipboard explicitly offered. Only registered paths may be served
 // by /files/download.
 type fileRegistry struct {
 	mu      sync.Mutex
-	byID    map[string]string
+	byID    map[string]registeredFile
 	byPath  map[string]string
 	order   []string
 	maxSize int
@@ -378,9 +435,18 @@ func newFileRegistry(maxSize int) *fileRegistry {
 		maxSize = maxDownloadTokens
 	}
 	return &fileRegistry{
-		byID:    map[string]string{},
+		byID:    map[string]registeredFile{},
 		byPath:  map[string]string{},
 		maxSize: maxSize,
+	}
+}
+
+func (r *fileRegistry) removeOrder(id string) {
+	for i, cur := range r.order {
+		if cur == id {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			return
+		}
 	}
 }
 
@@ -398,11 +464,21 @@ func (r *fileRegistry) Register(paths []string) []fileItem {
 			continue
 		}
 		info, err := os.Stat(clean)
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxUploadFile {
 			continue
 		}
 		seen[clean] = struct{}{}
 		id, ok := r.byPath[clean]
+		if ok {
+			if existing, exists := r.byID[id]; exists && os.SameFile(existing.info, info) {
+				r.byID[id] = registeredFile{path: clean, info: info}
+			} else {
+				delete(r.byID, id)
+				delete(r.byPath, clean)
+				r.removeOrder(id)
+				ok = false
+			}
+		}
 		if !ok {
 			var b [16]byte
 			if _, err := rand.Read(b[:]); err != nil {
@@ -412,12 +488,12 @@ func (r *fileRegistry) Register(paths []string) []fileItem {
 			for len(r.order) >= r.maxSize {
 				oldest := r.order[0]
 				r.order = r.order[1:]
-				if oldPath, exists := r.byID[oldest]; exists {
+				if old, exists := r.byID[oldest]; exists {
 					delete(r.byID, oldest)
-					delete(r.byPath, oldPath)
+					delete(r.byPath, old.path)
 				}
 			}
-			r.byID[id] = clean
+			r.byID[id] = registeredFile{path: clean, info: info}
 			r.byPath[clean] = id
 			r.order = append(r.order, id)
 		}
@@ -430,9 +506,9 @@ func (r *fileRegistry) Register(paths []string) []fileItem {
 	return items
 }
 
-func (r *fileRegistry) Lookup(id string) (string, bool) {
+func (r *fileRegistry) Lookup(id string) (registeredFile, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	p, ok := r.byID[id]
-	return p, ok
+	entry, ok := r.byID[id]
+	return entry, ok
 }

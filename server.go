@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/binary"
@@ -397,8 +398,12 @@ func (s *Server) streamDelta(w http.ResponseWriter, r *http.Request) {
 		s.deltaViewers--
 		s.mu.Unlock()
 	}()
-	done := r.Context().Done()
-	go func() { <-done; s.cond.Broadcast() }()
+	stop := context.AfterFunc(r.Context(), func() {
+		s.mu.Lock()
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	defer stop()
 
 	needKey := true
 	var lenHdr [4]byte
@@ -466,6 +471,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	s.viewers++
 	s.mjpegViewers++
 	s.needKeyframe = true
+	seen := s.version
 	s.mu.Unlock()
 	select {
 	case s.poke <- struct{}{}:
@@ -478,9 +484,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		s.mjpegViewers--
 		s.mu.Unlock()
 	}()
-	done := r.Context().Done()
-	go func() { <-done; s.cond.Broadcast() }()
-	var seen uint64
+	stop := context.AfterFunc(r.Context(), func() {
+		s.mu.Lock()
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	defer stop()
 	for {
 		s.mu.Lock()
 		for s.version == seen && r.Context().Err() == nil {
@@ -575,10 +584,15 @@ type inputEvent struct {
 	Shift bool   `json:"s"`
 }
 
+func hasMediaType(r *http.Request, want string) bool {
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && mt == want
+}
+
 // jsonOnly refuses anything but a JSON body: a page elsewhere cannot send
 // one without the browser asking this server first, which it refuses.
 func jsonOnly(w http.ResponseWriter, r *http.Request) bool {
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+	if hasMediaType(r, "application/json") {
 		return true
 	}
 	http.Error(w, "JSON only", http.StatusUnsupportedMediaType)
@@ -672,7 +686,7 @@ func (s *Server) clipboardImageSet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this host does not support image clipboard", http.StatusNotImplemented)
 		return
 	}
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "image/png") {
+	if !hasMediaType(r, "image/png") {
 		http.Error(w, "PNG only", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -791,12 +805,12 @@ func (s *Server) filesUpload(w http.ResponseWriter, r *http.Request) {
 // host clipboard, streaming it as a browser download.
 func (s *Server) filesDownload(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
-	path, ok := s.downloads.Lookup(id)
+	entry, ok := s.downloads.Lookup(id)
 	if !ok {
 		http.Error(w, "unknown or expired file", http.StatusNotFound)
 		return
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(entry.path)
 	if err != nil {
 		http.Error(w, "file is no longer available", http.StatusNotFound)
 		return
@@ -807,14 +821,22 @@ func (s *Server) filesDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not a regular file", http.StatusNotFound)
 		return
 	}
-	name := sanitizeFilename(filepath.Base(path))
+	if !os.SameFile(entry.info, info) {
+		http.Error(w, "file is no longer available", http.StatusNotFound)
+		return
+	}
+	if info.Size() > maxUploadFile {
+		http.Error(w, errFileTooBig.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	name := sanitizeFilename(filepath.Base(entry.path))
 	disp := mime.FormatMediaType("attachment", map[string]string{"filename": name})
 	if disp == "" {
 		disp = `attachment; filename="file"`
 	}
 	w.Header().Set("Content-Disposition", disp)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, name, info.ModTime(), f)
+	http.ServeContent(w, r, name, info.ModTime(), io.NewSectionReader(f, 0, info.Size()))
 }
 
 func (s *Server) clipboardReady(w http.ResponseWriter, r *http.Request) bool {

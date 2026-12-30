@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -134,8 +137,8 @@ func TestFileRegistryBoundsAndFilters(t *testing.T) {
 		t.Fatalf("register f1: %+v", items)
 	}
 	id1 := items[0].ID
-	if got, ok := reg.Lookup(id1); !ok || got != f1 {
-		t.Fatalf("lookup f1: %q %v", got, ok)
+	if got, ok := reg.Lookup(id1); !ok || got.path != f1 {
+		t.Fatalf("lookup f1: %+v %v", got, ok)
 	}
 	// Registering f2 and f3 evicts f1 when maxSize=2.
 	items2 := reg.Register([]string{f2, f3})
@@ -145,8 +148,224 @@ func TestFileRegistryBoundsAndFilters(t *testing.T) {
 	if _, ok := reg.Lookup(id1); ok {
 		t.Fatal("oldest token was not evicted")
 	}
-	if got, ok := reg.Lookup(items2[1].ID); !ok || got != f3 {
-		t.Fatalf("lookup f3: %q %v", got, ok)
+	if got, ok := reg.Lookup(items2[1].ID); !ok || got.path != f3 {
+		t.Fatalf("lookup f3: %+v %v", got, ok)
+	}
+}
+
+func makeIHDROnlyPNG(w, h uint32, bitDepth, colorType byte) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("\x89PNG\r\n\x1a\n")
+	writeChunk := func(typ string, data []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
+		buf.Write(lenBuf[:])
+		buf.WriteString(typ)
+		buf.Write(data)
+		crc := crc32.NewIEEE()
+		crc.Write([]byte(typ))
+		crc.Write(data)
+		binary.BigEndian.PutUint32(lenBuf[:], crc.Sum32())
+		buf.Write(lenBuf[:])
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = bitDepth
+	ihdr[9] = colorType
+	writeChunk("IHDR", ihdr)
+	return buf.Bytes()
+}
+
+func TestSaveUploadedFileFallbackExclusive(t *testing.T) {
+	dir := t.TempDir()
+	noHardLink := func(string, string) error { return syscall.ENOTSUP }
+
+	const workers = 16
+	var wg sync.WaitGroup
+	paths := make([]string, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			payload := strings.Repeat("x", i+1)
+			p, _, _, err := saveUploadedFileWith(dir, "same.txt", strings.NewReader(payload), 1024, noHardLink)
+			paths[i] = p
+			errs[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	seen := map[string]bool{}
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if seen[paths[i]] {
+			t.Fatalf("duplicate destination path %q", paths[i])
+		}
+		seen[paths[i]] = true
+		b, err := os.ReadFile(paths[i])
+		if err != nil {
+			t.Fatalf("read %q: %v", paths[i], err)
+		}
+		if len(b) != i+1 {
+			t.Fatalf("file %q overwritten: got len %d, want %d", paths[i], len(b), i+1)
+		}
+	}
+
+	// copyExclusive must refuse to overwrite an existing file.
+	src := filepath.Join(dir, "src.txt")
+	dst := filepath.Join(dir, "dst.txt")
+	os.WriteFile(src, []byte("new"), 0o600)
+	os.WriteFile(dst, []byte("old"), 0o600)
+	if err := copyExclusive(src, dst); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copyExclusive overwrite: got %v, want os.ErrExist", err)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "old" {
+		t.Fatalf("existing file overwritten: %q", b)
+	}
+}
+
+func TestValidatePNGEnforcesPixelAndByteBudget(t *testing.T) {
+	// 10000x10000 8-bit RGBA: 100M px > maxDIBPixels (64M).
+	tooManyPixels := makeIHDROnlyPNG(10000, 10000, 8, 6)
+	if err := validatePNG(tooManyPixels); !errors.Is(err, errImageInvalid) {
+		t.Fatalf("validatePNG oversized pixel count: got %v, want errImageInvalid", err)
+	}
+	if _, err := pngToDIB(tooManyPixels); !errors.Is(err, errImageInvalid) {
+		t.Fatalf("pngToDIB oversized pixel count: got %v, want errImageInvalid", err)
+	}
+
+	// 6000x6000 16-bit RGBA: 36M px * 8 bytes = 288 MB > 256 MB cap.
+	tooManyBytes := makeIHDROnlyPNG(6000, 6000, 16, 6)
+	if err := validatePNG(tooManyBytes); !errors.Is(err, errImageInvalid) {
+		t.Fatalf("validatePNG 16-bit byte budget: got %v, want errImageInvalid", err)
+	}
+	if _, err := pngToDIB(tooManyBytes); !errors.Is(err, errImageInvalid) {
+		t.Fatalf("pngToDIB 16-bit byte budget: got %v, want errImageInvalid", err)
+	}
+}
+
+func TestDownloadTokenRejectsReplacementAndEnforcesSizeLimit(t *testing.T) {
+	dir := t.TempDir()
+	orig := filepath.Join(dir, "doc.txt")
+	if err := os.WriteFile(orig, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	big := filepath.Join(dir, "huge.bin")
+	bf, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Truncate(maxUploadFile + 1); err != nil {
+		bf.Close()
+		t.Fatal(err)
+	}
+	bf.Close()
+
+	clip := &richFakeClipboard{}
+	clip.SetFiles([]string{orig, big})
+	s := NewServer("secret", &fakeScreen{}, clip)
+
+	// Registration skips the oversized file and issues a token only for orig.
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, request("POST", "/clipboard/get", "127.0.0.1:9", map[string]string{
+		"Cookie":       cookieName + "=secret",
+		"Content-Type": "application/json",
+	}, `{}`))
+	if w.Code != http.StatusOK {
+		t.Fatalf("/clipboard/get: %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Files []fileItem `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Files) != 1 || resp.Files[0].Name != "doc.txt" {
+		t.Fatalf("expected only doc.txt registered, got %+v", resp.Files)
+	}
+	token1 := resp.Files[0].ID
+
+	// Atomically replace orig with a different file (new inode).
+	repl := filepath.Join(dir, "doc.txt.new")
+	if err := os.WriteFile(repl, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(repl, orig); err != nil {
+		t.Fatal(err)
+	}
+
+	// Old token must be rejected with 404.
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, request("GET", "/files/download?id="+token1, "127.0.0.1:9", map[string]string{
+		"Cookie": cookieName + "=secret",
+	}, ""))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("replaced file download: got %d (%q), want 404", w.Code, w.Body.String())
+	}
+
+	// Re-registering the replaced path issues a new token pointing to the replacement.
+	reReg := s.downloads.Register([]string{orig})
+	if len(reReg) != 1 || reReg[0].ID == token1 {
+		t.Fatalf("expected new token for replaced file, old=%q got=%+v", token1, reReg)
+	}
+	token2 := reReg[0].ID
+
+	// If the registered file grows past maxUploadFile before download, reject with 413.
+	if err := os.Truncate(orig, maxUploadFile+1); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, request("GET", "/files/download?id="+token2, "127.0.0.1:9", map[string]string{
+		"Cookie": cookieName + "=secret",
+	}, ""))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("grown file download: got %d, want 413", w.Code)
+	}
+}
+
+func TestExactMediaTypeMatching(t *testing.T) {
+	clip := &richFakeClipboard{}
+	s := NewServer("secret", &fakeScreen{}, clip)
+	pngBytes := makeTestPNG(t, 2, 2, color.NRGBA{R: 1, G: 2, B: 3, A: 255})
+
+	// JSON endpoints reject subtype prefixes and accept normalized mixed case + params.
+	for ct, want := range map[string]int{
+		"application/json-extra":            http.StatusUnsupportedMediaType,
+		"APPLICATION/JSON; charset=UTF-8":   http.StatusNoContent,
+		"  application/json ; charset=utf8": http.StatusNoContent,
+	} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, request("POST", "/input", "127.0.0.1:9", map[string]string{
+			"Cookie":       cookieName + "=secret",
+			"Content-Type": ct,
+		}, `[]`))
+		if w.Code != want {
+			t.Errorf("/input Content-Type %q: got %d, want %d", ct, w.Code, want)
+		}
+	}
+
+	// PNG endpoint rejects subtype prefixes and accepts normalized mixed case + params.
+	for ct, want := range map[string]int{
+		"image/png-extra":      http.StatusUnsupportedMediaType,
+		"IMAGE/PNG; charset=x": http.StatusNoContent,
+	} {
+		r := httptest.NewRequest("POST", "/clipboard/image", bytes.NewReader(pngBytes))
+		r.Host = "127.0.0.1:9"
+		r.Header.Set("Cookie", cookieName+"=secret")
+		r.Header.Set("Content-Type", ct)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("/clipboard/image Content-Type %q: got %d, want %d", ct, w.Code, want)
+		}
 	}
 }
 

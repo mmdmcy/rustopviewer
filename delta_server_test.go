@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -196,5 +199,130 @@ func TestServerDeltaStreamMonitorAndQuality(t *testing.T) {
 	badMResp.Body.Close()
 	if badMResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown monitor: got %d, want 400", badMResp.StatusCode)
+	}
+}
+
+func readFirstMJPEGFrame(t *testing.T, r io.Reader) (int, int) {
+	t.Helper()
+	br := bufio.NewReader(r)
+	// Skip multipart headers up to blank line.
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read MJPEG header: %v", err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	// Read JPEG bytes through EOI (0xFF 0xD9) so a single frame works on a static screen.
+	var data []byte
+	var prev byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			t.Fatalf("read MJPEG frame: %v", err)
+		}
+		data = append(data, b)
+		if prev == 0xff && b == 0xd9 {
+			break
+		}
+		prev = b
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("decode MJPEG config: %v", err)
+	}
+	return cfg.Width, cfg.Height
+}
+
+func TestMJPEGReconnectDoesNotServeStaleMonitor(t *testing.T) {
+	scr := newDynamicScreen()
+	s := NewServer("secret", scr, nil)
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	// 1. Connect MJPEG viewer on DP-1 (128x64) so s.frame caches DP-1, then disconnect.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	req1, _ := http.NewRequestWithContext(ctx1, "GET", ts.URL+"/stream", nil)
+	req1.Header.Set("Cookie", cookieName+"=secret")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, h1 := readFirstMJPEGFrame(t, resp1.Body)
+	resp1.Body.Close()
+	cancel1()
+	if w1 != 128 || h1 != 64 {
+		t.Fatalf("first MJPEG frame: %dx%d, want 128x64", w1, h1)
+	}
+
+	// 2. Connect a delta viewer and switch to HDMI-1 (192x128) while no MJPEG viewer is connected.
+	ctxD, cancelD := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelD()
+	dreq, _ := http.NewRequestWithContext(ctxD, "GET", ts.URL+"/delta", nil)
+	dreq.Header.Set("Cookie", cookieName+"=secret")
+	dresp, err := http.DefaultClient.Do(dreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dresp.Body.Close()
+	readDeltaFrame(t, dresp.Body)
+
+	swReq, _ := http.NewRequest("POST", ts.URL+"/monitor", strings.NewReader(`{"name":"HDMI-1"}`))
+	swReq.Header.Set("Cookie", cookieName+"=secret")
+	swReq.Header.Set("Content-Type", "application/json")
+	swResp, err := http.DefaultClient.Do(swReq)
+	if err != nil || swResp.StatusCode != http.StatusOK {
+		t.Fatalf("/monitor switch: %v status=%v", err, swResp)
+	}
+	swResp.Body.Close()
+	readDeltaFrame(t, dresp.Body)
+
+	// 3. Reconnect MJPEG viewer: first frame MUST be HDMI-1 (192x128), never stale DP-1 (128x64).
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(ctx2, "GET", ts.URL+"/stream", nil)
+	req2.Header.Set("Cookie", cookieName+"=secret")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	w2, h2 := readFirstMJPEGFrame(t, resp2.Body)
+	if w2 != 192 || h2 != 128 {
+		t.Fatalf("reconnected MJPEG got stale monitor %dx%d, want 192x128", w2, h2)
+	}
+}
+
+func TestStreamCancellationExitsCleanly(t *testing.T) {
+	scr := newDynamicScreen()
+	s := NewServer("secret", scr, nil)
+
+	for _, path := range []string{"/delta", "/stream"} {
+		for i := 0; i < 20; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			r := httptest.NewRequest("GET", path, nil).WithContext(ctx)
+			r.Host = "127.0.0.1:9"
+			r.Header.Set("Cookie", cookieName+"=secret")
+			w := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				s.ServeHTTP(w, r)
+				close(done)
+			}()
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatalf("%s iteration %d hung after cancellation", path, i)
+			}
+		}
+	}
+	s.mu.Lock()
+	viewers, mjpeg, delta := s.viewers, s.mjpegViewers, s.deltaViewers
+	s.mu.Unlock()
+	if viewers != 0 || mjpeg != 0 || delta != 0 {
+		t.Fatalf("leaked viewer counts: viewers=%d mjpeg=%d delta=%d", viewers, mjpeg, delta)
 	}
 }
