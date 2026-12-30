@@ -832,6 +832,8 @@ type wlrCapture struct {
 	outID   uint32
 	manager uint32
 	version uint32
+	// bufferWait overrides the 5s buffer negotiation timeout in tests.
+	bufferWait time.Duration
 
 	mu    sync.Mutex
 	buf   *shmBuffer
@@ -924,16 +926,25 @@ func (x *wlrCapture) capture() ([]byte, int, int, error) {
 			return nil, 0, 0, err
 		}
 		var o [4]uint32
+		bufferWait := x.bufferWait
+		if bufferWait <= 0 {
+			bufferWait = 5 * time.Second
+		}
+		timer := time.NewTimer(bufferWait)
 		select {
 		case o = <-x.ask:
+			timer.Stop()
 		case r := <-x.res:
+			timer.Stop()
 			if !r.ok {
 				x.endFrame()
 				return nil, 0, 0, errors.New("the compositor refused to capture the output")
 			}
 		case <-x.w.c.done:
+			timer.Stop()
 			return nil, 0, 0, x.w.c.closedErr()
-		case <-time.After(5 * time.Second):
+		case <-timer.C:
+			x.endFrame()
 			return nil, 0, 0, errors.New("the compositor did not describe the capture buffer in time")
 		}
 		if o[1] == 0 {
@@ -957,6 +968,7 @@ func (x *wlrCapture) capture() ([]byte, int, int, error) {
 			op = 0 // copy: at once
 		}
 		if err := x.w.c.send(x.frame, op, new(wlRequest).uint(x.buf.id)); err != nil {
+			x.endFrame()
 			return nil, 0, 0, err
 		}
 	}

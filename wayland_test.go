@@ -81,8 +81,10 @@ type fakeCompositor struct {
 	selection uint32 // our client's source that holds the selection
 	offers    uint32
 	remote    string // text the "other program" offers
-	damage    [][4]int32
-	captures  int
+	damage             [][4]int32
+	captures           int
+	stallNextWlrBuffer bool
+	wlrDestroyed       []uint32
 }
 
 func newFakeCompositor(t *testing.T, globals ...string) (*fakeCompositor, string) {
@@ -278,9 +280,20 @@ func (f *fakeCompositor) request(object uint32, op uint16, e *wlEvent) {
 	case "zwlr_screencopy_manager_v1.0": // capture_output
 		frame := e.uint()
 		set(frame, "zwlr_screencopy_frame_v1")
+		f.mu.Lock()
+		stall := f.stallNextWlrBuffer
+		f.stallNextWlrBuffer = false
+		f.mu.Unlock()
+		if stall {
+			return
+		}
 		stride := f.width*4 + 16 // padded rows
 		f.send(frame, 0, new(wlRequest).uint(shmXBGR8888).uint(uint32(f.width)).uint(uint32(f.height)).uint(uint32(stride)))
 		f.send(frame, 6, nil) // buffer_done
+	case "zwlr_screencopy_frame_v1.1": // destroy
+		f.mu.Lock()
+		f.wlrDestroyed = append(f.wlrDestroyed, object)
+		f.mu.Unlock()
 	case "zwlr_screencopy_frame_v1.0", "zwlr_screencopy_frame_v1.2": // copy, copy_with_damage
 		buffer := e.uint()
 		f.mu.Lock()
@@ -497,7 +510,7 @@ func TestWaylandExtImageCopyCapture(t *testing.T) {
 }
 
 func TestWaylandScreencopy(t *testing.T) {
-	_, w := dialFake(t, "zwlr_screencopy_manager_v1")
+	f, w := dialFake(t, "zwlr_screencopy_manager_v1")
 	if w.method != "wlr-screencopy-unstable-v1" {
 		t.Fatalf("capture through %s", w.method)
 	}
@@ -508,6 +521,30 @@ func TestWaylandScreencopy(t *testing.T) {
 	// The first frame was taken while dialling; rows are padded and the
 	// compositor says they are bottom-up.
 	checkPattern(t, pixels, 64, 32, 2, true)
+
+	// A buffer-negotiation timeout must end the incomplete frame so the next
+	// capture starts fresh instead of waiting forever.
+	x := w.capture.(*wlrCapture)
+	x.bufferWait = 50 * time.Millisecond
+	f.mu.Lock()
+	f.stallNextWlrBuffer = true
+	beforeDestroyed := len(f.wlrDestroyed)
+	f.mu.Unlock()
+	if _, _, _, err := x.capture(); err == nil || !strings.Contains(err.Error(), "did not describe the capture buffer") {
+		t.Fatalf("stalled negotiation: got %v", err)
+	}
+	if x.frame != 0 {
+		t.Fatalf("timed-out screencopy frame was not cleared: %d", x.frame)
+	}
+	waitUntil(t, "timed-out frame destroy", func() bool {
+		var n int
+		f.snapshot(func() { n = len(f.wlrDestroyed) })
+		return n > beforeDestroyed
+	})
+	if pixels, err = w.Capture(); err != nil {
+		t.Fatalf("capture after negotiation timeout failed: %v", err)
+	}
+	checkPattern(t, pixels, 64, 32, 3, true)
 }
 
 func TestWaylandNoCapture(t *testing.T) {
