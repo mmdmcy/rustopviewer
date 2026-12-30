@@ -8,39 +8,46 @@
 </head>
 <body>
 <div id="stage">
-  <canvas id="screen" aria-label="remote screen"></canvas>
-  <img id="fallback" alt="remote screen" draggable="false" hidden>
+  <canvas id="screen" tabindex="0" role="application" aria-label="remote screen (press Ctrl+Alt+B to jump to toolbar)" title="Click to control remote screen (press Ctrl+Alt+B to jump to toolbar)"></canvas>
+  <img id="fallback" tabindex="0" role="application" alt="remote screen" aria-label="remote screen (press Ctrl+Alt+B to jump to toolbar)" title="Click to control remote screen (press Ctrl+Alt+B to jump to toolbar)" draggable="false" hidden>
 </div>
 <div id="dropzone" hidden><div>Drop files to send to remote</div></div>
-<div id="bar">
-  <select id="monitors" hidden title="Switch remote monitor" aria-label="Monitor"></select>
-  <select id="quality" title="Stream quality" aria-label="Quality">
-    <option value="fast">Fast</option>
-    <option value="balanced" selected>Balanced</option>
-    <option value="crisp">Crisp</option>
-  </select>
-  <button id="zoom" type="button" title="Toggle fit-to-window vs 1:1 native pixels">Fit</button>
-  <button id="fullscreen" type="button" title="Toggle fullscreen">Fullscreen</button>
-  <button id="paste" type="button" hidden title="Send this computer's clipboard to the remote and paste it there (Ctrl+V / ⌘V does the same)">Paste here</button>
-  <button id="copy" type="button" hidden title="Get the remote's clipboard (text, image or copied files)">Copy from remote</button>
-  <button id="sendfile" type="button" title="Send files to the remote (or drag and drop onto the screen)">Send file</button>
-  <input id="fileinput" type="file" multiple hidden>
+<div id="bar" role="toolbar" aria-label="Viewer controls">
+  <div id="barcontrols">
+    <select id="monitors" hidden title="Switch remote monitor" aria-label="Monitor"></select>
+    <select id="quality" title="Stream quality" aria-label="Quality">
+      <option value="fast">Fast</option>
+      <option value="balanced" selected>Balanced</option>
+      <option value="crisp">Crisp</option>
+    </select>
+    <button id="zoom" type="button" aria-pressed="false" title="Toggle fit-to-window vs 1:1 native pixels">Fit</button>
+    <button id="touchmode" type="button" aria-pressed="true" hidden title="Toggle touch between remote input and local pan/scroll">Input</button>
+    <button id="fullscreen" type="button" title="Toggle fullscreen">Fullscreen</button>
+    <button id="paste" type="button" hidden title="Send this computer's clipboard to the remote and paste it there (Ctrl+V / ⌘V does the same)">Paste here</button>
+    <button id="copy" type="button" hidden title="Get the remote's clipboard (text, image or copied files)">Copy from remote</button>
+    <button id="sendfile" type="button" title="Send files to the remote (or drag and drop onto the screen)">Send file</button>
+    <button id="retry" type="button" hidden title="Reconnect to the remote screen">Retry</button>
+    <input id="fileinput" type="file" multiple hidden>
+  </div>
+  <button id="bartoggle" type="button" aria-expanded="true" aria-controls="barcontrols" aria-label="Collapse toolbar" title="Collapse or expand toolbar">▾</button>
 </div>
-<div id="downloads" hidden>
+<div id="downloads" role="dialog" aria-label="Remote files" hidden>
   <div class="dlhead"><span>Remote files</span><button id="dlclose" type="button" aria-label="Dismiss">×</button></div>
   <div id="dllist"></div>
 </div>
-<div id="clip" hidden>
+<div id="clip" role="dialog" aria-label="Clipboard" hidden>
   <p id="clipnote"></p>
+  <p id="cliperr" class="err" role="alert" hidden></p>
   <textarea id="cliptext" spellcheck="false" aria-label="clipboard text"></textarea>
   <img id="clipimg" alt="remote clipboard image" hidden>
-  <div>
+  <div class="clipactions">
     <a id="clipimgdl" class="btn" download="clipboard.png" hidden>Download PNG</a>
     <button id="clipsend" type="button">Send to remote</button>
     <button id="clipclose" type="button">Close</button>
   </div>
 </div>
-<div id="status">connecting…</div>
+<div id="status" aria-hidden="true">connecting…</div>
+<div id="announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 <script src="/viewer.js"></script>
 </body>
 </html>

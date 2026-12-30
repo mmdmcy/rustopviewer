@@ -4,29 +4,65 @@
 const $ = (id) => document.getElementById(id);
 const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
 const fallbackImg = $("fallback");
-const status = $("status"), panel = $("clip"), area = $("cliptext");
+const status = $("status"), announce = $("announce"), panel = $("clip"), area = $("cliptext");
+const clipErr = $("cliperr"), clipSendBtn = $("clipsend");
 const clipImg = $("clipimg"), clipImgDl = $("clipimgdl");
 const dropzone = $("dropzone"), downloads = $("downloads"), dllist = $("dllist"), fileInput = $("fileinput");
 const monitorSelect = $("monitors"), qualitySelect = $("quality"), zoomBtn = $("zoom"), fsBtn = $("fullscreen");
+const touchModeBtn = $("touchmode"), retryBtn = $("retry"), bar = $("bar"), barToggle = $("bartoggle");
 const MAX_CLIP = 1 << 20;
 const MAX_IMG = 16 << 20;
+const MAX_INPUT_EVENTS = 400;
+const MAX_INPUT_BYTES = 60 * 1024;
+const MAX_UPLOAD_FILES = 32;
+const MAX_UPLOAD_FILE = 256 * 1024 * 1024;
 let width = 0, height = 0, queue = [], quiet;
 let clipboard = false, clipboardImage = false, clipboardFiles = false;
-let hold = false, sending = false;
+let hold = false, sending = false, streamReady = false, connState = "connecting";
+let lastConfirmedMonitor = "", lastConfirmedQuality = "balanced";
 let known = null, knownFilesKey = "", knownImageSig = "", clipImgURL = "";
-let hostMac = false, usingFallback = false;
+let hostMac = false, usingFallback = false, touchPanMode = false;
 let statFrames = 0, statBytes = 0, statTiles = 0, statStamp = performance.now(), statusPinned = false;
+let lastFocusBeforeOverlay = null;
 const held = new Set();
 const remoteHeld = new Set();
+const pressedButtons = new Map();
 const suppressedPasteKeys = new Set();
 const viewerMac = /Mac|iPhone|iPad/.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
+const coarsePointer = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
 
-function say(text, holdMs = 5000) {
+if (coarsePointer) {
+  touchModeBtn.hidden = false;
+}
+if (!document.fullscreenEnabled || typeof document.documentElement.requestFullscreen !== "function") {
+  fsBtn.disabled = true;
+  fsBtn.title = "Fullscreen is not supported in this browser";
+}
+
+function announceText(text) {
+  if (!announce) return;
+  announce.textContent = "";
+  requestAnimationFrame(() => { announce.textContent = text; });
+}
+
+function say(text, holdMs = 5000, speak = true) {
   status.textContent = text;
   status.style.display = "";
   statusPinned = true;
+  if (speak) announceText(text);
   clearTimeout(quiet);
   quiet = setTimeout(() => { statusPinned = false; }, holdMs);
+}
+
+function setConnState(next, message) {
+  connState = next;
+  const ready = next === "connected";
+  if (!ready && streamReady) {
+    releaseAllRemote();
+  }
+  streamReady = ready;
+  retryBtn.hidden = next !== "auth_failed" && next !== "disconnected";
+  if (message) say(message, next === "connected" ? 4000 : 12000);
 }
 
 function fmtSize(n) {
@@ -46,48 +82,95 @@ function updateMonitors(list) {
     opt.value = m.name;
     opt.textContent = `${m.name} (${m.width}×${m.height})`;
     opt.selected = !!m.active;
+    if (m.active) lastConfirmedMonitor = m.name;
     monitorSelect.append(opt);
   }
+  if (!lastConfirmedMonitor && list.length) lastConfirmedMonitor = list[0].name;
   monitorSelect.hidden = false;
 }
 
-fetch("/info").then((r) => r.json()).then((info) => {
-  width = info.width; height = info.height;
-  if (width && height) { canvas.width = width; canvas.height = height; }
-  say(`${width}×${height}` + (info.error ? ` · ${info.error}` : ""));
-  clipboard = !!info.clipboard;
-  clipboardImage = !!info.clipboardImage;
-  clipboardFiles = !!info.clipboardFiles;
-  hostMac = info.os === "darwin";
-  if (info.quality) qualitySelect.value = info.quality;
-  updateMonitors(info.monitors);
-  $("paste").hidden = !clipboard;
-  $("copy").hidden = !clipboard;
-  if (clipboard) remoteClipboard().then((data) => {
-    known = data.text || "";
-    if (data.files && data.files.length) knownFilesKey = filesKey(data.files);
-  }, () => {});
-  if (info.delta && typeof createImageBitmap === "function" && window.ReadableStream) {
-    runDeltaLoop();
-  } else {
-    enableFallback();
+let deltaAbort = null;
+async function init() {
+  setConnState("connecting", "connecting…");
+  try {
+    const r = await fetch("/info");
+    if (r.status === 401 || r.status === 403) {
+      setConnState("auth_failed", `authentication failed (${r.status})`);
+      return;
+    }
+    if (!r.ok) throw new Error(`info ${r.status}`);
+    const info = await r.json();
+    width = info.width; height = info.height;
+    if (width && height) { canvas.width = width; canvas.height = height; }
+    say(`${width}×${height}` + (info.error ? ` · ${info.error}` : ""));
+    clipboard = !!info.clipboard;
+    clipboardImage = !!info.clipboardImage;
+    clipboardFiles = !!info.clipboardFiles;
+    hostMac = info.os === "darwin";
+    if (info.quality) {
+      qualitySelect.value = info.quality;
+      lastConfirmedQuality = info.quality;
+    }
+    updateMonitors(info.monitors);
+    $("paste").hidden = !clipboard;
+    $("copy").hidden = !clipboard;
+    if (clipboard) {
+      remoteClipboard().then(async (data) => {
+        known = data.text || "";
+        if (data.files && data.files.length) knownFilesKey = filesKey(data.files);
+        if (data.hasImage && clipboardImage) {
+          try {
+            const ir = await post("/clipboard/image/get", {});
+            if (ir.ok && ir.status !== 204) {
+              knownImageSig = await blobSig(await ir.blob());
+            }
+          } catch {}
+        }
+      }, () => {});
+    }
+    if (info.delta && typeof createImageBitmap === "function" && window.ReadableStream) {
+      usingFallback = false;
+      canvas.hidden = false;
+      fallbackImg.hidden = true;
+      runDeltaLoop();
+    } else {
+      enableFallback();
+    }
+  } catch (e) {
+    setConnState("disconnected", `could not connect (${e.message})`);
   }
-}).catch(() => enableFallback());
+}
+
+init();
 
 function enableFallback() {
   usingFallback = true;
   canvas.hidden = true;
   fallbackImg.hidden = false;
-  fallbackImg.src = "/stream";
+  fallbackImg.onload = () => setConnState("connected", `${fallbackImg.naturalWidth || width}×${fallbackImg.naturalHeight || height}`);
+  fallbackImg.onerror = () => setConnState("disconnected", "stream lost — press Retry to reconnect");
+  fallbackImg.src = `/stream?t=${Date.now()}`;
 }
+
+retryBtn.addEventListener("click", (ev) => {
+  ev.currentTarget.blur();
+  if (deltaAbort) { deltaAbort.abort(); deltaAbort = null; }
+  init();
+});
 
 // Parse and paint ROV1 dirty-tile frames from /delta with auto-reconnect.
 async function runDeltaLoop() {
   let retryMs = 500;
   for (;;) {
     let reader = null;
+    const ac = new AbortController();
+    deltaAbort = ac;
     try {
-      const r = await fetch("/delta");
+      const r = await fetch("/delta", { signal: ac.signal });
+      if (r.status === 401 || r.status === 403) {
+        setConnState("auth_failed", `authentication failed (${r.status})`);
+        return;
+      }
       if (!r.ok || !r.body) throw new Error(`stream ${r.status}`);
       reader = r.body.getReader();
       let pending = new Uint8Array(0);
@@ -120,13 +203,16 @@ async function runDeltaLoop() {
         if (isKey) {
           needKey = false;
           retryMs = 500;
+          if (!streamReady) setConnState("connected", `${width}×${height} · connected`);
         }
       }
     } catch (e) {
-      say(`stream reconnecting… (${e.message})`, 3000);
+      if (ac.signal.aborted) return;
+      setConnState("reconnecting", `stream reconnecting… (${e.message})`);
       await new Promise((res) => setTimeout(res, retryMs));
       retryMs = Math.min(retryMs * 2, 4000);
     } finally {
+      if (deltaAbort === ac) deltaAbort = null;
       if (reader) {
         await reader.cancel().catch(() => {});
         try { reader.releaseLock(); } catch {}
@@ -209,25 +295,53 @@ async function paintDeltaFrame(payload, expectKeyframe) {
   return isKey;
 }
 
+barToggle.addEventListener("click", () => {
+  const collapsed = bar.classList.toggle("collapsed");
+  barToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  barToggle.setAttribute("aria-label", collapsed ? "Expand toolbar" : "Collapse toolbar");
+  barToggle.textContent = collapsed ? "▸" : "▾";
+});
+
+touchModeBtn.addEventListener("click", () => {
+  touchPanMode = !touchPanMode;
+  document.body.classList.toggle("pan", touchPanMode);
+  touchModeBtn.textContent = touchPanMode ? "Pan" : "Input";
+  touchModeBtn.setAttribute("aria-pressed", touchPanMode ? "false" : "true");
+  if (touchPanMode) releaseAllRemote();
+  say(touchPanMode ? "touch mode: pan and scroll" : "touch mode: remote input", 3000);
+});
+
 monitorSelect.addEventListener("change", async () => {
+  const requested = monitorSelect.value;
+  monitorSelect.disabled = true;
   monitorSelect.blur();
   try {
-    const res = await (await post("/monitor", { name: monitorSelect.value })).json();
+    const res = await (await post("/monitor", { name: requested })).json();
     if (res.width && res.height) { width = res.width; height = res.height; }
+    lastConfirmedMonitor = requested;
     updateMonitors(res.monitors);
-    say(`monitor: ${monitorSelect.value} (${width}×${height})`);
+    say(`monitor: ${requested} (${width}×${height})`);
   } catch (e) {
+    monitorSelect.value = lastConfirmedMonitor;
     say(`monitor: ${e.message}`);
+  } finally {
+    monitorSelect.disabled = false;
   }
 });
 
 qualitySelect.addEventListener("change", async () => {
+  const requested = qualitySelect.value;
+  qualitySelect.disabled = true;
   qualitySelect.blur();
   try {
-    await post("/quality", { quality: qualitySelect.value });
-    say(`quality: ${qualitySelect.value}`);
+    await post("/quality", { quality: requested });
+    lastConfirmedQuality = requested;
+    say(`quality: ${requested}`);
   } catch (e) {
+    qualitySelect.value = lastConfirmedQuality;
     say(`quality: ${e.message}`);
+  } finally {
+    qualitySelect.disabled = false;
   }
 });
 
@@ -235,14 +349,19 @@ zoomBtn.addEventListener("click", (ev) => {
   ev.currentTarget.blur();
   const actual = document.body.classList.toggle("actual");
   zoomBtn.textContent = actual ? "1:1" : "Fit";
+  zoomBtn.setAttribute("aria-pressed", actual ? "true" : "false");
 });
 
 fsBtn.addEventListener("click", (ev) => {
   ev.currentTarget.blur();
+  if (!document.fullscreenEnabled || typeof document.documentElement.requestFullscreen !== "function") {
+    say("fullscreen is not supported in this browser");
+    return;
+  }
   if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen?.().catch(() => {});
+    document.documentElement.requestFullscreen().catch((e) => say(`fullscreen: ${e && e.message ? e.message : "denied"}`));
   } else {
-    document.exitFullscreen?.().catch(() => {});
+    document.exitFullscreen?.().catch((e) => say(`fullscreen: ${e && e.message ? e.message : "failed"}`));
   }
 });
 document.addEventListener("fullscreenchange", () => {
@@ -254,9 +373,26 @@ function send(event, immediate = false) {
   else queue.push(event);
   if (immediate) flushInput();
 }
+
+function takeBoundedBatch() {
+  const batch = [];
+  let bytes = 2; // "[" and "]"
+  while (queue.length && batch.length < MAX_INPUT_EVENTS) {
+    const ev = queue[0];
+    const encodedLen = JSON.stringify(ev).length + (batch.length ? 1 : 0);
+    if (batch.length > 0 && bytes + encodedLen > MAX_INPUT_BYTES) break;
+    queue.shift();
+    batch.push(ev);
+    bytes += encodedLen;
+  }
+  return batch;
+}
+
 function flushInput() {
   if (!queue.length || hold || sending) return;
-  const batch = queue; queue = []; sending = true;
+  const batch = takeBoundedBatch();
+  if (!batch.length) return;
+  sending = true;
   for (const ev of batch) {
     if (ev.t === "key") {
       if (ev.d) remoteHeld.add(ev.k);
@@ -264,34 +400,92 @@ function flushInput() {
     }
   }
   fetch("/input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(batch) })
-    .catch(() => say("connection lost"))
+    .then(async (r) => {
+      if (!r.ok) {
+        const msg = (await r.text()).trim() || `HTTP ${r.status}`;
+        say(`input failed: ${msg}`, 8000);
+      }
+    })
+    .catch(() => say("input failed: connection lost", 8000))
     .finally(() => { sending = false; if (queue.length && !hold) flushInput(); });
 }
 setInterval(flushInput, 16);
 
 const activeSurface = () => (usingFallback ? fallbackImg : canvas);
 
-function position(ev) {
+function position(ev, requireInside = false) {
   const el = activeSurface();
   const box = el.getBoundingClientRect();
   const w = usingFallback ? (fallbackImg.naturalWidth || width) : (canvas.width || width);
   const h = usingFallback ? (fallbackImg.naturalHeight || height) : (canvas.height || height);
-  if (!w || !h) return null;
+  if (!w || !h || !box.width || !box.height) return null;
   const scale = Math.min(box.width / w, box.height / h);
-  const left = box.left + (box.width - w * scale) / 2;
-  const top = box.top + (box.height - h * scale) / 2;
-  return { x: Math.round((ev.clientX - left) / scale), y: Math.round((ev.clientY - top) / scale) };
+  const drawW = w * scale;
+  const drawH = h * scale;
+  const left = box.left + (box.width - drawW) / 2;
+  const top = box.top + (box.height - drawH) / 2;
+  const inside = ev.clientX >= left && ev.clientX <= left + drawW && ev.clientY >= top && ev.clientY <= top + drawH;
+  if (requireInside && !inside) return null;
+  const rawX = Math.round((ev.clientX - left) / scale);
+  const rawY = Math.round((ev.clientY - top) / scale);
+  return {
+    x: Math.max(0, Math.min(w - 1, rawX)),
+    y: Math.max(0, Math.min(h - 1, rawY)),
+  };
 }
 const button = (ev) => (ev.button === 0 ? 1 : ev.button === 1 ? 2 : ev.button === 2 ? 3 : 0);
 
+function releaseAllRemote() {
+  for (const [, btn] of pressedButtons) {
+    if (btn) send({ t: "up", b: btn });
+  }
+  pressedButtons.clear();
+  for (const key of held) send({ t: "key", k: hostKey(key), d: false, s: false });
+  held.clear();
+  for (const key of remoteHeld) send({ t: "key", k: key, d: false, s: false });
+  remoteHeld.clear();
+  suppressedPasteKeys.clear();
+  flushInput();
+}
+
 for (const el of [canvas, fallbackImg]) {
-  el.addEventListener("mousemove", (ev) => { const p = position(ev); if (p) send({ t: "move", x: p.x, y: p.y }); });
-  el.addEventListener("mousedown", (ev) => { ev.preventDefault(); const p = position(ev); if (p) send({ t: "move", x: p.x, y: p.y }); send({ t: "down", b: button(ev) }, true); });
-  el.addEventListener("mouseup", (ev) => { ev.preventDefault(); send({ t: "up", b: button(ev) }, true); });
+  el.addEventListener("pointermove", (ev) => {
+    if (!streamReady || touchPanMode) return;
+    const isDragging = pressedButtons.has(ev.pointerId);
+    const p = position(ev, !isDragging);
+    if (p) send({ t: "move", x: p.x, y: p.y });
+  });
+  el.addEventListener("pointerdown", (ev) => {
+    if (!streamReady || touchPanMode) return;
+    const p = position(ev, true);
+    if (!p) return;
+    ev.preventDefault();
+    el.focus();
+    const btn = button(ev);
+    if (!btn) return;
+    try { el.setPointerCapture?.(ev.pointerId); } catch {}
+    pressedButtons.set(ev.pointerId, btn);
+    send({ t: "move", x: p.x, y: p.y });
+    send({ t: "down", b: btn }, true);
+  });
+  const releasePointer = (ev) => {
+    const btn = pressedButtons.get(ev.pointerId);
+    if (!btn) return;
+    ev.preventDefault();
+    pressedButtons.delete(ev.pointerId);
+    try { el.releasePointerCapture?.(ev.pointerId); } catch {}
+    send({ t: "up", b: btn }, true);
+  };
+  el.addEventListener("pointerup", releasePointer);
+  el.addEventListener("pointercancel", releasePointer);
+  el.addEventListener("lostpointercapture", releasePointer);
   el.addEventListener("contextmenu", (ev) => ev.preventDefault());
   let wheel = 0;
   el.addEventListener("wheel", (ev) => {
+    if (!streamReady) return;
     if (document.body.classList.contains("actual") && ev.altKey) return;
+    const p = position(ev, true);
+    if (!p) return;
     ev.preventDefault();
     wheel += ev.deltaY;
     const steps = Math.trunc(wheel / 60);
@@ -308,10 +502,28 @@ function hostKey(key) {
 const pasteKey = () => (hostMac ? "Meta" : "Control");
 
 const inOverlay = (ev) => ev.target instanceof Element && (ev.target.closest("#clip") !== null || ev.target.closest("#downloads") !== null || ev.target.closest("#bar") !== null);
+const remoteFocused = () => document.activeElement === canvas || document.activeElement === fallbackImg;
 const shortcut = (ev, keys) => (ev.ctrlKey || ev.metaKey) && !ev.altKey && keys.includes(ev.key.toLowerCase());
 
+function jumpToToolbar() {
+  releaseAllRemote();
+  if (bar.classList.contains("collapsed")) barToggle.click();
+  const target = bar.querySelector("button:not([hidden]):not(:disabled), select:not([hidden]):not(:disabled)");
+  if (target) target.focus();
+  else barToggle.focus();
+}
+
 window.addEventListener("keydown", (ev) => {
-  if (inOverlay(ev)) return;
+  if (ev.key === "Escape") {
+    if (!panel.hidden) { ev.preventDefault(); closePanel(); return; }
+    if (!downloads.hidden) { ev.preventDefault(); closeDownloads(); return; }
+  }
+  if (ev.ctrlKey && ev.altKey && ev.key.toLowerCase() === "b") {
+    ev.preventDefault();
+    jumpToToolbar();
+    return;
+  }
+  if (inOverlay(ev) || !remoteFocused() || !streamReady) return;
   const keyId = ev.code || ev.key.toLowerCase();
   if (ev.repeat && suppressedPasteKeys.has(keyId)) {
     ev.preventDefault();
@@ -319,8 +531,6 @@ window.addEventListener("keydown", (ev) => {
   }
   const paste = clipboard && !ev.repeat && shortcut(ev, ["v"]);
   if (paste) {
-    // Let the browser fire the paste event, but suppress the remote keystroke
-    // until clipboard installation succeeds so a failure never pastes stale data.
     suppressedPasteKeys.add(keyId);
     startPaste();
     return;
@@ -331,18 +541,18 @@ window.addEventListener("keydown", (ev) => {
   if (clipboard && !ev.repeat && shortcut(ev, ["c", "x"])) afterCopy();
 });
 window.addEventListener("keyup", (ev) => {
-  if (inOverlay(ev)) return;
-  ev.preventDefault();
   const keyId = ev.code || ev.key.toLowerCase();
-  if (suppressedPasteKeys.delete(keyId)) return;
-  held.delete(ev.key);
+  if (suppressedPasteKeys.delete(keyId)) {
+    ev.preventDefault();
+    return;
+  }
+  if (!held.delete(ev.key)) return;
+  if (!inOverlay(ev) && remoteFocused()) ev.preventDefault();
   send({ t: "key", k: hostKey(ev.key), d: false, s: ev.shiftKey }, true);
 });
-window.addEventListener("blur", () => {
-  for (const key of held) send({ t: "key", k: hostKey(key), d: false, s: false });
-  held.clear();
-  suppressedPasteKeys.clear();
-  flushInput();
+window.addEventListener("blur", releaseAllRemote);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) releaseAllRemote();
 });
 
 // Drag and drop files anywhere on the viewer window.
@@ -388,6 +598,19 @@ fileInput.addEventListener("change", () => {
 function uploadFiles(fileList, pressKeys) {
   const files = Array.from(fileList);
   if (!files.length) { hold = false; flushInput(); return; }
+  if (files.length > MAX_UPLOAD_FILES) {
+    hold = false;
+    flushInput();
+    say(`send file: too many files (${files.length}, limit ${MAX_UPLOAD_FILES})`, 8000);
+    return;
+  }
+  const oversized = files.find((f) => f.size > MAX_UPLOAD_FILE);
+  if (oversized) {
+    hold = false;
+    flushInput();
+    say(`send file: ${oversized.name} is larger than 256 MB`, 8000);
+    return;
+  }
   const label = files.length === 1 ? files[0].name : `${files.length} files`;
   say(`sending ${label}…`, 30000);
   const form = new FormData();
@@ -399,7 +622,7 @@ function uploadFiles(fileList, pressKeys) {
   xhr.upload.onprogress = (ev) => {
     if (ev.lengthComputable && ev.total > 0) {
       const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-      say(`sending ${label} (${pct}%)…`, 30000);
+      say(`sending ${label} (${pct}%)…`, 30000, false);
     }
   };
   xhr.onload = () => {
@@ -436,8 +659,6 @@ async function remoteClipboard() { return (await post("/clipboard/get", {})).jso
 
 function sendPasteShortcut() {
   const mod = pasteKey();
-  // Prepend ahead of input queued while hold=true, and keep mod held if
-  // the remote already has it down so follow-up shortcuts (e.g. Ctrl+S) work.
   const events = remoteHeld.has(mod)
     ? [["v", true], ["v", false]]
     : [[mod, true], ["v", true], ["v", false], [mod, false]];
@@ -473,8 +694,10 @@ async function finishImagePaste(blob, pressKeys) {
     if (!r.ok) throw new Error((await r.text()).trim() || `image paste failed (${r.status})`);
     say(`pasted image (${fmtSize(png.size)})`);
     if (pressKeys) sendPasteShortcut();
+    return { ok: true };
   } catch (e) {
     say(`paste image: ${e.message}`);
+    return { ok: false, error: e.message };
   } finally {
     hold = false;
     flushInput();
@@ -510,7 +733,7 @@ function startPaste() {
 }
 
 document.addEventListener("paste", (ev) => {
-  if (inOverlay(ev) || !clipboard) return;
+  if (inOverlay(ev) || !clipboard || !remoteFocused()) return;
   ev.preventDefault();
   pasteSeq++;
   clearTimeout(pasteWait);
@@ -552,13 +775,21 @@ async function readClipboard() {
 
 async function finishPaste(text, pressKeys) {
   try {
-    if (!text) { say("this computer's clipboard holds no text"); return; }
-    if (new TextEncoder().encode(text).length > MAX_CLIP) throw new Error("the clipboard holds more than 1 MB of text; RustOp Viewer carries up to 1 MB");
+    if (!text) {
+      const msg = "this computer's clipboard holds no text";
+      say(msg);
+      return { ok: false, error: msg };
+    }
+    if (new TextEncoder().encode(text).length > MAX_CLIP) {
+      throw new Error("the clipboard holds more than 1 MB of text; RustOp Viewer carries up to 1 MB");
+    }
     await post("/clipboard/set", { text });
     known = text;
     if (pressKeys) sendPasteShortcut();
+    return { ok: true };
   } catch (e) {
     say(`paste: ${e.message}`);
+    return { ok: false, error: e.message };
   } finally {
     hold = false;
     flushInput();
@@ -579,6 +810,7 @@ function filesKey(files) {
 }
 
 function showDownloads(files) {
+  lastFocusBeforeOverlay = document.activeElement;
   dllist.textContent = "";
   for (const f of files) {
     const row = document.createElement("div");
@@ -599,8 +831,16 @@ function showDownloads(files) {
     dllist.append(row);
   }
   downloads.hidden = false;
+  $("dlclose").focus();
 }
-$("dlclose").addEventListener("click", () => { downloads.hidden = true; });
+function closeDownloads() {
+  downloads.hidden = true;
+  if (lastFocusBeforeOverlay && typeof lastFocusBeforeOverlay.focus === "function") {
+    lastFocusBeforeOverlay.focus();
+  }
+  lastFocusBeforeOverlay = null;
+}
+$("dlclose").addEventListener("click", closeDownloads);
 
 async function blobSig(blob) {
   const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
@@ -671,31 +911,66 @@ function clearClipImgURL() {
   if (clipImgURL) { URL.revokeObjectURL(clipImgURL); clipImgURL = ""; }
 }
 function openPanel(mode, text) {
+  lastFocusBeforeOverlay = document.activeElement;
   clearClipImgURL();
+  clipErr.hidden = true;
+  clipErr.textContent = "";
   clipImg.hidden = true;
   clipImgDl.hidden = true;
   area.hidden = false;
   $("clipnote").textContent = mode === "paste"
     ? "The browser does not let this page read its clipboard. Paste into this box (Ctrl+V or ⌘V), then Send to remote."
     : "The browser does not let this page write its clipboard. The remote's text is selected: press Ctrl+C (or ⌘C) to copy it.";
-  $("clipsend").hidden = mode !== "paste";
+  clipSendBtn.hidden = mode !== "paste";
+  clipSendBtn.disabled = false;
   panel.hidden = false;
   area.value = text || "";
   area.focus();
   area.select();
 }
 function openImagePanel(blob) {
+  lastFocusBeforeOverlay = document.activeElement;
   clearClipImgURL();
+  clipErr.hidden = true;
+  clipErr.textContent = "";
   clipImgURL = URL.createObjectURL(blob);
   area.hidden = true;
-  $("clipsend").hidden = true;
+  clipSendBtn.hidden = true;
   $("clipnote").textContent = "The browser did not let this page write the remote image to your clipboard. Download it or right-click to copy:";
   clipImg.src = clipImgURL;
   clipImg.hidden = false;
   clipImgDl.href = clipImgURL;
   clipImgDl.hidden = false;
   panel.hidden = false;
+  $("clipclose").focus();
 }
-function closePanel() { clearClipImgURL(); panel.hidden = true; area.value = ""; clipImg.src = ""; }
+function closePanel() {
+  clearClipImgURL();
+  panel.hidden = true;
+  clipErr.hidden = true;
+  clipErr.textContent = "";
+  clipSendBtn.disabled = false;
+  area.value = "";
+  clipImg.src = "";
+  if (lastFocusBeforeOverlay && typeof lastFocusBeforeOverlay.focus === "function") {
+    lastFocusBeforeOverlay.focus();
+  }
+  lastFocusBeforeOverlay = null;
+}
 $("clipclose").addEventListener("click", closePanel);
-$("clipsend").addEventListener("click", () => { const text = area.value; closePanel(); hold = true; finishPaste(text, true); });
+clipSendBtn.addEventListener("click", async () => {
+  const text = area.value;
+  clipErr.hidden = true;
+  clipErr.textContent = "";
+  clipSendBtn.disabled = true;
+  hold = true;
+  const res = await finishPaste(text, true);
+  clipSendBtn.disabled = false;
+  if (res && res.ok) {
+    closePanel();
+  } else {
+    clipErr.textContent = (res && res.error) ? res.error : "Could not send text to remote";
+    clipErr.hidden = false;
+    area.focus();
+  }
+});
